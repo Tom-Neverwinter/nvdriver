@@ -242,6 +242,13 @@ else
 fi
 
 echo "== remove host configuration =="
+# Always stop nvdriver-tune.service before removing its binary and unit, even when UNLOAD=0.
+if have_systemd; then
+  if ! sudo systemctl stop nvdriver-tune.service 2>/dev/null &&
+     systemctl is-active --quiet nvdriver-tune.service 2>/dev/null; then
+    echo "WARN: failed to stop nvdriver-tune.service; check 'systemctl status nvdriver-tune.service'." >&2
+  fi
+fi
 for f in \
   /etc/modprobe.d/nvdriver.conf \
   /etc/modules-load.d/nvdriver.conf \
@@ -249,6 +256,7 @@ for f in \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
   /usr/local/sbin/nvdriver-cdi-patch \
   /usr/local/sbin/nvdriver-tune \
+  /etc/default/nvdriver-tune \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf; do
   if [ -e "$f" ]; then
     sudo rm -f -- "$f"

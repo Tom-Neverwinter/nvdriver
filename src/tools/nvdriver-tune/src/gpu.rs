@@ -36,22 +36,34 @@ impl GpuFamily {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "gv100" => Self::Gv100,
-            "gp100" => Self::Gp100,
-            "ga100" => Self::Ga100,
-            _ => Self::Other,
+            "gv100" => Some(Self::Gv100),
+            "gp100" => Some(Self::Gp100),
+            "ga100" => Some(Self::Ga100),
+            "other" => Some(Self::Other),
+            _ => None,
         }
     }
 
+    pub fn parse(s: &str) -> Self {
+        Self::try_parse(s).unwrap_or(Self::Other)
+    }
+
+    /// True if the kernel exposes a live-applied clock control AND live clock readback path
+    /// suitable for runtime calibration. GP100 and GA100 only consume `*_hbm_ndiv_map` at
+    /// bring-up, so they remain inventory-only for calibration until live apply + readback exist.
+    pub const fn supports_live_calibration(self) -> bool {
+        matches!(self, Self::Gv100)
+    }
+
     /// Descending HBM2/HBM2e NDIV ladder (highest unlock -> stock baseline).
-    /// Matches `hbm_clock::HBM_BACKOFF_LADDER` on GV100.
+    /// Matches `hbm_clock::{HBM_BACKOFF_LADDER, GP100_BACKOFF_LADDER, GA100_BACKOFF_LADDER}`.
     pub const fn hbm_ladder(self) -> &'static [u16] {
         match self {
             Self::Gv100 => &[82, 78, 74, 70, 67, 65],
-            Self::Gp100 => &[62, 58, 56, 53],
-            Self::Ga100 => &[56, 52, 48, 45],
+            Self::Gp100 => &[66, 62, 58, 55, 53],
+            Self::Ga100 => &[80, 76, 72, 70, 67, 64],
             Self::Other => &[],
         }
     }
@@ -61,7 +73,7 @@ impl GpuFamily {
         match self {
             Self::Gv100 => 65,
             Self::Gp100 => 53,
-            Self::Ga100 => 45,
+            Self::Ga100 => 64,
             Self::Other => 0,
         }
     }
@@ -143,6 +155,18 @@ impl GpuFamily {
         None
     }
 
+    /// Returns the closest HBM ladder rung matching `measured_mhz` within `tol_mhz`.
+    pub fn hbm_rung_for_mhz(self, measured_mhz: u32, tol_mhz: f32) -> Option<u16> {
+        let mut best: Option<(u16, f32)> = None;
+        for &ndiv in self.hbm_ladder() {
+            let diff = (measured_mhz as f32 - self.hbm_ndiv_to_mhz(ndiv)).abs();
+            if diff <= tol_mhz && best.is_none_or(|(_, d)| diff < d) {
+                best = Some((ndiv, diff));
+            }
+        }
+        best.map(|(n, _)| n)
+    }
+
     /// Returns the next lower GPC rung strictly below `current`, or `None` if already at floor.
     pub const fn next_lower_gpc(self, current: u16, pmu_volt_enabled: bool) -> Option<u16> {
         let ladder = self.gpc_ladder(pmu_volt_enabled);
@@ -186,29 +210,49 @@ pub struct DiscoveredGpu {
     pub family: GpuFamily,
 }
 
-/// Normalizes a PCI BDF string to lowercase `"dddd:bb:dd.f"` (assuming domain 0 if omitted).
-pub fn normalize_bdf(raw: &str) -> Option<String> {
+impl DiscoveredGpu {
+    /// True when the card exposes a hardware-bound identity (PCIe DSN or GPU UUID) rather than
+    /// falling back to its PCIe slot (`bdf:...`), so saved silicon ceilings can safely follow the
+    /// physical card across reboots and slot swaps.
+    pub fn has_stable_identity(&self) -> bool {
+        self.dsn.is_some() || self.uuid.is_some()
+    }
+}
+
+/// Parses a PCI BDF selector into `(domain_opt, bus, dev, func)`.
+/// `domain_opt` is `Some(dom)` for explicit `dddd:bb:dd.f` and `None` for domainless `bb:dd.f`
+/// (which matches any PCI domain in `hbm_clock::parse_bdf_clock_override_bytes`).
+pub fn parse_bdf_parts(raw: &str) -> Option<(Option<u16>, u8, u8, u8)> {
     let s = raw.trim().to_ascii_lowercase();
     let parts: Vec<&str> = s.split(':').collect();
-    let (dom, bus, devfn) = match parts.as_slice() {
-        [d, b, df] => (*d, *b, *df),
-        [b, df] => ("0000", *b, *df),
+    let (dom_opt, bus, devfn) = match parts.as_slice() {
+        [d, b, df] => (Some(u16::from_str_radix(d, 16).ok()?), *b, *df),
+        [b, df] => (None, *b, *df),
         _ => return None,
     };
     let (dev, func) = devfn.split_once('.')?;
-    let dom = u16::from_str_radix(dom, 16).ok()?;
     let bus = u8::from_str_radix(bus, 16).ok()?;
     let dev = u8::from_str_radix(dev, 16).ok()?;
     let func = u8::from_str_radix(func, 16).ok()?;
     if dev > 31 || func > 7 {
         return None;
     }
+    Some((dom_opt, bus, dev, func))
+}
+
+/// Normalizes a PCI BDF string to lowercase `"dddd:bb:dd.f"` (assuming domain 0 if omitted).
+pub fn normalize_bdf(raw: &str) -> Option<String> {
+    let (dom_opt, bus, dev, func) = parse_bdf_parts(raw)?;
+    let dom = dom_opt.unwrap_or(0);
     Some(format!("{dom:04x}:{bus:02x}:{dev:02x}.{func:x}"))
 }
 
-/// Compact domain-0 BDF form (`"bb:dd.f"`) for dense sysfs `*_map` strings; full form otherwise.
-pub fn compact_bdf(bdf: &str) -> &str {
-    bdf.strip_prefix("0000:").unwrap_or(bdf)
+/// Computes the driver's `nv_rs_pci_gpu_id` encoding (`(domain << 16) | (bus << 8) | dev`)
+/// from a canonical BDF string, used to match `NVRM: Xid (GPU:0x%08x)` records.
+pub fn pci_gpu_id_of_bdf(bdf: &str) -> Option<u32> {
+    let (dom_opt, bus, dev, _func) = parse_bdf_parts(bdf)?;
+    let dom = dom_opt?;
+    Some((u32::from(dom) << 16) | (u32::from(bus) << 8) | u32::from(dev))
 }
 
 /// Extracts the 64-bit PCIe Device Serial Number from PCIe Extended Capability `0x0003`
@@ -404,11 +448,22 @@ mod tests {
         );
         assert_eq!(normalize_bdf("bad"), None);
         assert_eq!(GpuFamily::from_pci_device(0x1db5), GpuFamily::Gv100);
+        assert!(GpuFamily::Gv100.supports_live_calibration());
+        assert!(!GpuFamily::Gp100.supports_live_calibration());
+        assert!(!GpuFamily::Ga100.supports_live_calibration());
+        assert_eq!(GpuFamily::Ga100.stock_hbm_ndiv(), 64);
+        assert_eq!(GpuFamily::Ga100.hbm_ladder(), &[80, 76, 72, 70, 67, 64]);
+        assert_eq!(GpuFamily::Gp100.stock_hbm_ndiv(), 53);
+        assert_eq!(GpuFamily::Gp100.hbm_ladder(), &[66, 62, 58, 55, 53]);
         assert_eq!(GpuFamily::Gv100.next_lower_hbm(82), Some(78));
         assert_eq!(GpuFamily::Gv100.next_lower_hbm(65), None);
         assert_eq!(GpuFamily::Gv100.next_lower_gpc(190, true), Some(184));
         assert_eq!(GpuFamily::Gv100.next_lower_gpc(172, true), None);
         assert_eq!(GpuFamily::Gv100.gpc_ladder(false), &[172]);
+        assert_eq!(pci_gpu_id_of_bdf("0000:81:00.0"), Some(0x0000_8100));
+        assert_eq!(pci_gpu_id_of_bdf("0001:b3:04.0"), Some(0x0001_b304));
+        assert_eq!(parse_bdf_parts("81:00.0"), Some((None, 0x81, 0, 0)));
+        assert_eq!(parse_bdf_parts("0000:81:00.0"), Some((Some(0), 0x81, 0, 0)));
     }
 
     #[test]

@@ -49,7 +49,12 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
-AUTO_TUNE=${AUTO_TUNE:-1}
+if [ -z "${AUTO_TUNE:-}" ]; then
+  case "${NVDRIVER_AUTO_TUNE:-}" in
+    0|false|FALSE|no|NO) AUTO_TUNE=0 ;;
+    *) AUTO_TUNE=1 ;;
+  esac
+fi
 # Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
 # AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
 # boot, so a reboot after a failed bring-up comes back with a working desktop instead
@@ -253,7 +258,7 @@ acquire_policy_lock() {
 }
 if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
    [ "$AUTO_TUNE" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
-   [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+   [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; then
   # The binder reconcile below writes systemd state even when every configuration
   # switch is off, so an existing unit puts that run in the same lock domain as an
   # install that enables it: without the lock an all-off rerun could disable the
@@ -613,6 +618,7 @@ After=systemd-modules-load.service systemd-udev-trigger.service nvdriver-devnode
 Type=simple
 Nice=19
 IOSchedulingClass=idle
+EnvironmentFile=-/etc/default/nvdriver-tune
 ExecStart=/usr/local/sbin/nvdriver-tune watch
 Restart=on-failure
 RestartSec=5
@@ -622,15 +628,23 @@ WantedBy=multi-user.target
 EOF
   sudo systemctl daemon-reload 2>/dev/null || true
 fi
-if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
-  if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
-    sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
+if command -v systemctl >/dev/null 2>&1 && { [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; }; then
+  sudo mkdir -p /etc/default
+  if [ "$AUTO_TUNE" = "1" ]; then
+    printf 'NVDRIVER_AUTO_TUNE=1\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
   else
-    sudo systemctl disable nvdriver-tune.service 2>/dev/null || true
-    if [ "$AUTO_TUNE" != "1" ]; then
-      echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+    printf 'NVDRIVER_AUTO_TUNE=0\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
+  fi
+  if [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+    if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
+      sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
     else
-      echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+      sudo systemctl disable nvdriver-tune.service 2>/dev/null || true
+      if [ "$AUTO_TUNE" != "1" ]; then
+        echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+      else
+        echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+      fi
     fi
   fi
 fi
@@ -683,8 +697,19 @@ echo "nvdriver installed and verified."
 if [ "$PERSISTENCED_WAS_ACTIVE" = "1" ]; then
   sudo systemctl start nvidia-persistenced 2>/dev/null || echo "WARN: nvidia-persistenced did not restart; check 'systemctl status nvidia-persistenced'." >&2
 fi
-if [ "$AUTO_TUNE" = "1" ] && [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
-  sudo systemctl start nvdriver-tune.service 2>/dev/null || true
+if [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/dev/null 2>&1; then
+  # Re-check the persisted operator policy under the policy lock so an earlier opted-in
+  # install cannot start nvdriver-tune after a later AUTO_TUNE=0 / NVDRIVER_AUTO_TUNE=0 run.
+  acquire_policy_lock
+  TUNE_POLICY_OPT_OUT=0
+  if [ -f /etc/default/nvdriver-tune ] &&
+     grep -Eq '^[[:space:]]*NVDRIVER_AUTO_TUNE=(0|false|FALSE|no|NO)[[:space:]]*$' /etc/default/nvdriver-tune; then
+    TUNE_POLICY_OPT_OUT=1
+  fi
+  if [ "$AUTO_TUNE" = "1" ] && [ "$TUNE_POLICY_OPT_OUT" = "0" ] && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+    sudo systemctl start nvdriver-tune.service 2>/dev/null || true
+  fi
+  release_policy_lock
 fi
 
 install_volta_forever

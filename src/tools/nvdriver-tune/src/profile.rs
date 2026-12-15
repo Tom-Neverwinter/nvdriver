@@ -19,6 +19,8 @@ pub enum ProfileStatus {
     Probing,
     Calibrated,
     Demoted,
+    /// Calibration exhausted all allowed rungs (or the floor rung crashed) — no validated override.
+    Failed,
 }
 
 impl ProfileStatus {
@@ -28,15 +30,18 @@ impl ProfileStatus {
             Self::Probing => "probing",
             Self::Calibrated => "calibrated",
             Self::Demoted => "demoted",
+            Self::Failed => "failed",
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "probing" => Self::Probing,
-            "calibrated" => Self::Calibrated,
-            "demoted" => Self::Demoted,
-            _ => Self::Unprofiled,
+            "unprofiled" => Some(Self::Unprofiled),
+            "probing" => Some(Self::Probing),
+            "calibrated" => Some(Self::Calibrated),
+            "demoted" => Some(Self::Demoted),
+            "failed" => Some(Self::Failed),
+            _ => None,
         }
     }
 }
@@ -57,11 +62,12 @@ impl ClockDomain {
         }
     }
 
-    pub fn parse(s: &str) -> Self {
+    pub fn try_parse(s: &str) -> Option<Self> {
         match s.trim() {
-            "hbm" => Self::Hbm,
-            "gpc" => Self::Gpc,
-            _ => Self::None,
+            "none" => Some(Self::None),
+            "hbm" => Some(Self::Hbm),
+            "gpc" => Some(Self::Gpc),
+            _ => None,
         }
     }
 }
@@ -87,9 +93,17 @@ pub struct GpuProfile {
     pub hbm_bw_gbps: f32,
     /// Measured SM LRF/FMA throughput in GFLOPS (0.0 if not measured).
     pub sm_gflops: f32,
-    /// Crash breadcrumb written before probing a higher rung; cleared once the rung finishes.
+    /// Crash breadcrumb written before probing a candidate rung; cleared once the rung finishes.
     pub testing_domain: ClockDomain,
     pub testing_ndiv: u16,
+    /// Pending HBM map restoration after an interrupted probe or failed restore write
+    /// (`Some(0)` = remove per-BDF entry, `Some(n)` = write `n`).
+    pub pending_restore_hbm: Option<u16>,
+    /// Pending GPC map restoration after an interrupted probe or failed restore write
+    /// (`Some(0)` = remove per-BDF entry, `Some(n)` = write `n`).
+    pub pending_restore_gpc: Option<u16>,
+    /// True when a demotion was persisted durably before sysfs application succeeded.
+    pub pending_sysfs_sync: bool,
     /// Total runtime demotions (crash breadcrumbs or live Xid/ECC ratchets).
     pub demotions: u32,
     pub updated_epoch: u64,
@@ -112,9 +126,18 @@ impl GpuProfile {
             sm_gflops: 0.0,
             testing_domain: ClockDomain::None,
             testing_ndiv: 0,
+            pending_restore_hbm: None,
+            pending_restore_gpc: None,
+            pending_sysfs_sync: false,
             demotions: 0,
             updated_epoch: now_epoch(),
         }
+    }
+
+    /// True if this profile is keyed by a hardware-bound identifier (`dsn:` or `uuid:`) rather
+    /// than a slot-only `bdf:` fallback.
+    pub fn has_stable_identity(&self) -> bool {
+        !self.id.starts_with("bdf:")
     }
 
     pub fn touch_metadata(&mut self, gpu: &DiscoveredGpu) {
@@ -157,36 +180,58 @@ impl GpuProfile {
     }
 
     /// Reconciles an interrupted probe breadcrumb (e.g. kernel panic / reset mid-benchmark):
-    /// blacklists `testing_ndiv` and steps down to the next safe rung below it.
+    /// blacklists `testing_ndiv` and steps down to the next lower allowed rung below it.
+    /// If no lower allowed rung exists (e.g. the floor rung itself crashed), clears the override
+    /// (`0`), schedules removal of any per-BDF sysfs entry, and marks the profile `Failed` so the
+    /// failed floor is never re-applied or re-probed automatically.
     pub fn reconcile_crash_breadcrumb(&mut self, pmu_volt_enabled: bool) -> bool {
         if self.testing_domain == ClockDomain::None || self.testing_ndiv == 0 {
             return false;
         }
         let bad = self.testing_ndiv;
+        let mut exhausted = false;
         match self.testing_domain {
             ClockDomain::Hbm => {
                 self.record_bad_hbm(bad);
                 if self.hbm_ndiv == 0 || self.hbm_ndiv >= bad {
-                    self.hbm_ndiv = self
-                        .family
-                        .next_lower_hbm(bad)
-                        .unwrap_or_else(|| self.family.stock_hbm_ndiv());
+                    match self.family.next_lower_hbm(bad) {
+                        Some(next) if self.is_hbm_allowed(next) => {
+                            self.hbm_ndiv = next;
+                            self.pending_sysfs_sync = true;
+                        }
+                        _ => {
+                            self.hbm_ndiv = 0;
+                            self.pending_restore_hbm = Some(0);
+                            exhausted = true;
+                        }
+                    }
                 }
             }
             ClockDomain::Gpc => {
                 self.record_bad_gpc(bad);
                 if self.gpc_ndiv == 0 || self.gpc_ndiv >= bad {
-                    self.gpc_ndiv = self
-                        .family
-                        .next_lower_gpc(bad, pmu_volt_enabled)
-                        .unwrap_or_else(|| self.family.safe_gpc_ndiv());
+                    match self.family.next_lower_gpc(bad, pmu_volt_enabled) {
+                        Some(next) if self.is_gpc_allowed(next) => {
+                            self.gpc_ndiv = next;
+                            self.pending_sysfs_sync = true;
+                        }
+                        _ => {
+                            self.gpc_ndiv = 0;
+                            self.pending_restore_gpc = Some(0);
+                            exhausted = true;
+                        }
+                    }
                 }
             }
             ClockDomain::None => {}
         }
         self.testing_domain = ClockDomain::None;
         self.testing_ndiv = 0;
-        self.status = ProfileStatus::Demoted;
+        self.status = if exhausted {
+            ProfileStatus::Failed
+        } else {
+            ProfileStatus::Demoted
+        };
         self.demotions = self.demotions.saturating_add(1);
         self.updated_epoch = now_epoch();
         true
@@ -265,6 +310,23 @@ pub struct ProfileStore {
     pub profiles: BTreeMap<String, GpuProfile>,
 }
 
+fn parse_err(line_no: usize, msg: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("profiles.conf line {line_no}: {msg}"),
+    )
+}
+
+fn parse_opt_u16(val: &str, line_no: usize, key: &str) -> io::Result<Option<u16>> {
+    if val.is_empty() || val == "none" {
+        Ok(None)
+    } else {
+        val.parse::<u16>()
+            .map(Some)
+            .map_err(|_| parse_err(line_no, format!("invalid {key}: {val:?}")))
+    }
+}
+
 impl ProfileStore {
     pub fn new() -> Self {
         Self {
@@ -273,73 +335,108 @@ impl ProfileStore {
         }
     }
 
+    /// Loads `profiles.conf`, returning an empty store ONLY for `ErrorKind::NotFound`.
+    /// Malformed fields, corrupt recovery breadcrumbs, and unsupported schema versions return
+    /// an `InvalidData` error.
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read_to_string(path) {
-            Ok(text) => Ok(Self::parse(&text)),
+            Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::new()),
             Err(e) => Err(e),
         }
     }
 
-    pub fn parse(text: &str) -> Self {
+    pub fn parse(text: &str) -> io::Result<Self> {
         let mut store = Self::new();
         let mut cur_id: Option<String> = None;
-        for raw_line in text.lines() {
+        let mut saw_schema = false;
+        let mut saw_content = false;
+
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(sec) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-                let id = sec.trim().to_string();
-                if !id.is_empty() {
-                    store
-                        .profiles
-                        .entry(id.clone())
-                        .or_insert_with(|| GpuProfile {
-                            id: id.clone(),
-                            family: GpuFamily::Other,
-                            pci_device: 0,
-                            last_bdf: String::new(),
-                            uuid: None,
-                            status: ProfileStatus::Unprofiled,
-                            hbm_ndiv: 0,
-                            hbm_min_bad_ndiv: 0,
-                            gpc_ndiv: 0,
-                            gpc_min_bad_ndiv: 0,
-                            hbm_bw_gbps: 0.0,
-                            sm_gflops: 0.0,
-                            testing_domain: ClockDomain::None,
-                            testing_ndiv: 0,
-                            demotions: 0,
-                            updated_epoch: 0,
-                        });
-                    cur_id = Some(id);
-                }
+            saw_content = true;
+            if line.starts_with('[') {
+                let sec = line
+                    .strip_prefix('[')
+                    .and_then(|l| l.strip_suffix(']'))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        parse_err(line_no, format!("malformed section header: {line:?}"))
+                    })?;
+                let id = sec.to_string();
+                store
+                    .profiles
+                    .entry(id.clone())
+                    .or_insert_with(|| GpuProfile {
+                        id: id.clone(),
+                        family: GpuFamily::Other,
+                        pci_device: 0,
+                        last_bdf: String::new(),
+                        uuid: None,
+                        status: ProfileStatus::Unprofiled,
+                        hbm_ndiv: 0,
+                        hbm_min_bad_ndiv: 0,
+                        gpc_ndiv: 0,
+                        gpc_min_bad_ndiv: 0,
+                        hbm_bw_gbps: 0.0,
+                        sm_gflops: 0.0,
+                        testing_domain: ClockDomain::None,
+                        testing_ndiv: 0,
+                        pending_restore_hbm: None,
+                        pending_restore_gpc: None,
+                        pending_sysfs_sync: false,
+                        demotions: 0,
+                        updated_epoch: 0,
+                    });
+                cur_id = Some(id);
                 continue;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| parse_err(line_no, format!("expected key = value, got {line:?}")))?;
             let key = k.trim();
             let val = v.trim();
             if cur_id.is_none() {
                 if key == "schema_version" {
-                    if let Ok(v) = val.parse::<u32>() {
-                        store.schema_version = v;
+                    let ver = val.parse::<u32>().map_err(|_| {
+                        parse_err(line_no, format!("invalid schema_version: {val:?}"))
+                    })?;
+                    if ver != SCHEMA_VERSION {
+                        return Err(parse_err(
+                            line_no,
+                            format!("unsupported schema_version {ver} (expected {SCHEMA_VERSION})"),
+                        ));
                     }
+                    store.schema_version = ver;
+                    saw_schema = true;
+                    continue;
                 }
-                continue;
+                return Err(parse_err(
+                    line_no,
+                    format!("unexpected top-level key {key:?} outside profile section"),
+                ));
             }
-            let Some(prof) = cur_id.as_ref().and_then(|id| store.profiles.get_mut(id)) else {
-                continue;
-            };
+            let prof = cur_id
+                .as_ref()
+                .and_then(|id| store.profiles.get_mut(id))
+                .expect("section inserted above");
             match key {
-                "family" => prof.family = GpuFamily::parse(val),
+                "family" => {
+                    prof.family = GpuFamily::try_parse(val)
+                        .ok_or_else(|| parse_err(line_no, format!("invalid family: {val:?}")))?;
+                }
                 "pci_device" => {
-                    let hex = val.strip_prefix("0x").unwrap_or(val);
-                    if let Ok(d) = u16::from_str_radix(hex, 16) {
-                        prof.pci_device = d;
-                    }
+                    let hex = val
+                        .strip_prefix("0x")
+                        .or_else(|| val.strip_prefix("0X"))
+                        .unwrap_or(val);
+                    prof.pci_device = u16::from_str_radix(hex, 16)
+                        .map_err(|_| parse_err(line_no, format!("invalid pci_device: {val:?}")))?;
                 }
                 "last_bdf" => prof.last_bdf = val.to_string(),
                 "uuid" => {
@@ -349,57 +446,98 @@ impl ProfileStore {
                         Some(val.to_string())
                     };
                 }
-                "status" => prof.status = ProfileStatus::parse(val),
+                "status" => {
+                    prof.status = ProfileStatus::try_parse(val)
+                        .ok_or_else(|| parse_err(line_no, format!("invalid status: {val:?}")))?;
+                }
                 "hbm_ndiv" => {
-                    if let Ok(n) = val.parse::<u16>() {
-                        prof.hbm_ndiv = n;
-                    }
+                    prof.hbm_ndiv = val
+                        .parse::<u16>()
+                        .map_err(|_| parse_err(line_no, format!("invalid hbm_ndiv: {val:?}")))?;
                 }
                 "hbm_min_bad_ndiv" => {
-                    if let Ok(n) = val.parse::<u16>() {
-                        prof.hbm_min_bad_ndiv = n;
-                    }
+                    prof.hbm_min_bad_ndiv = val.parse::<u16>().map_err(|_| {
+                        parse_err(line_no, format!("invalid hbm_min_bad_ndiv: {val:?}"))
+                    })?;
                 }
                 "gpc_ndiv" => {
-                    if let Ok(n) = val.parse::<u16>() {
-                        prof.gpc_ndiv = n;
-                    }
+                    prof.gpc_ndiv = val
+                        .parse::<u16>()
+                        .map_err(|_| parse_err(line_no, format!("invalid gpc_ndiv: {val:?}")))?;
                 }
                 "gpc_min_bad_ndiv" => {
-                    if let Ok(n) = val.parse::<u16>() {
-                        prof.gpc_min_bad_ndiv = n;
-                    }
+                    prof.gpc_min_bad_ndiv = val.parse::<u16>().map_err(|_| {
+                        parse_err(line_no, format!("invalid gpc_min_bad_ndiv: {val:?}"))
+                    })?;
                 }
                 "hbm_bw_gbps" => {
-                    if let Ok(n) = val.parse::<f32>() {
-                        prof.hbm_bw_gbps = n;
+                    let n = val
+                        .parse::<f32>()
+                        .map_err(|_| parse_err(line_no, format!("invalid hbm_bw_gbps: {val:?}")))?;
+                    if !n.is_finite() {
+                        return Err(parse_err(
+                            line_no,
+                            format!("non-finite hbm_bw_gbps: {val:?}"),
+                        ));
                     }
+                    prof.hbm_bw_gbps = n;
                 }
                 "sm_gflops" => {
-                    if let Ok(n) = val.parse::<f32>() {
-                        prof.sm_gflops = n;
+                    let n = val
+                        .parse::<f32>()
+                        .map_err(|_| parse_err(line_no, format!("invalid sm_gflops: {val:?}")))?;
+                    if !n.is_finite() {
+                        return Err(parse_err(line_no, format!("non-finite sm_gflops: {val:?}")));
                     }
+                    prof.sm_gflops = n;
                 }
-                "testing_domain" => prof.testing_domain = ClockDomain::parse(val),
+                "testing_domain" => {
+                    prof.testing_domain = ClockDomain::try_parse(val).ok_or_else(|| {
+                        parse_err(line_no, format!("invalid testing_domain: {val:?}"))
+                    })?;
+                }
                 "testing_ndiv" => {
-                    if let Ok(n) = val.parse::<u16>() {
-                        prof.testing_ndiv = n;
-                    }
+                    prof.testing_ndiv = val.parse::<u16>().map_err(|_| {
+                        parse_err(line_no, format!("invalid testing_ndiv: {val:?}"))
+                    })?;
+                }
+                "pending_restore_hbm" => {
+                    prof.pending_restore_hbm = parse_opt_u16(val, line_no, "pending_restore_hbm")?;
+                }
+                "pending_restore_gpc" => {
+                    prof.pending_restore_gpc = parse_opt_u16(val, line_no, "pending_restore_gpc")?;
+                }
+                "pending_sysfs_sync" => {
+                    prof.pending_sysfs_sync = match val {
+                        "true" | "1" => true,
+                        "false" | "0" => false,
+                        _ => {
+                            return Err(parse_err(
+                                line_no,
+                                format!("invalid pending_sysfs_sync: {val:?}"),
+                            ));
+                        }
+                    };
                 }
                 "demotions" => {
-                    if let Ok(n) = val.parse::<u32>() {
-                        prof.demotions = n;
-                    }
+                    prof.demotions = val
+                        .parse::<u32>()
+                        .map_err(|_| parse_err(line_no, format!("invalid demotions: {val:?}")))?;
                 }
                 "updated_epoch" => {
-                    if let Ok(n) = val.parse::<u64>() {
-                        prof.updated_epoch = n;
-                    }
+                    prof.updated_epoch = val.parse::<u64>().map_err(|_| {
+                        parse_err(line_no, format!("invalid updated_epoch: {val:?}"))
+                    })?;
                 }
-                _ => {}
+                _ => {
+                    return Err(parse_err(line_no, format!("unknown profile key {key:?}")));
+                }
             }
         }
-        store
+        if saw_content && !saw_schema {
+            return Err(parse_err(1, "missing required schema_version header"));
+        }
+        Ok(store)
     }
 
     pub fn serialize(&self) -> String {
@@ -424,20 +562,36 @@ impl ProfileStore {
             out.push_str(&format!("sm_gflops = {:.1}\n", p.sm_gflops));
             out.push_str(&format!("testing_domain = {}\n", p.testing_domain.as_str()));
             out.push_str(&format!("testing_ndiv = {}\n", p.testing_ndiv));
+            if let Some(v) = p.pending_restore_hbm {
+                out.push_str(&format!("pending_restore_hbm = {v}\n"));
+            }
+            if let Some(v) = p.pending_restore_gpc {
+                out.push_str(&format!("pending_restore_gpc = {v}\n"));
+            }
+            if p.pending_sysfs_sync {
+                out.push_str("pending_sysfs_sync = true\n");
+            }
             out.push_str(&format!("demotions = {}\n", p.demotions));
             out.push_str(&format!("updated_epoch = {}\n", p.updated_epoch));
         }
         out
     }
 
-    /// Writes `profiles.conf` durably (`write` -> `sync_all` -> atomic `rename` -> dir `sync_all`).
+    /// Writes `profiles.conf` durably (`open parent dir` -> `write` -> `sync_all` -> atomic
+    /// `rename` -> parent `dir.sync_all`), removing the temporary file if any step fails.
     pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
+        // Open parent directory BEFORE committing so we never rename without being able to fsync.
+        let dir = File::open(parent)?;
         let tmp = tmp_path(path);
+        let mut cleanup = TempFileGuard {
+            path: tmp.clone(),
+            armed: true,
+        };
         {
             let mut f = OpenOptions::new()
                 .create(true)
@@ -448,19 +602,27 @@ impl ProfileStore {
             f.sync_all()?;
         }
         fs::rename(&tmp, path)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-        }
+        cleanup.armed = false;
+        dir.sync_all()?;
         Ok(())
     }
 
     /// Finds a mutable profile by its current/last PCI BDF.
     pub fn find_by_bdf_mut(&mut self, bdf: &str) -> Option<&mut GpuProfile> {
         self.profiles.values_mut().find(|p| p.last_bdf == bdf)
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -477,11 +639,11 @@ pub struct StateLock {
 
 impl StateLock {
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
-        if let Some(parent) = state_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        let parent = match state_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent)?;
         let mut lock_os = state_path.as_os_str().to_os_string();
         lock_os.push(".lock");
         let file = OpenOptions::new()
@@ -540,19 +702,47 @@ mod tests {
         prof.gpc_min_bad_ndiv = 190;
         prof.hbm_bw_gbps = 912.5;
         prof.sm_gflops = 14123.4;
+        prof.pending_restore_hbm = Some(74);
+        prof.pending_sysfs_sync = true;
         prof.demotions = 2;
         store.profiles.insert(prof.id.clone(), prof.clone());
 
         let text = store.serialize();
-        let parsed = ProfileStore::parse(&text);
+        let parsed = ProfileStore::parse(&text).unwrap();
         assert_eq!(parsed.schema_version, SCHEMA_VERSION);
         let p2 = parsed.profiles.get(&prof.id).unwrap();
         assert_eq!(p2.hbm_ndiv, 78);
         assert_eq!(p2.hbm_min_bad_ndiv, 82);
         assert_eq!(p2.gpc_ndiv, 184);
         assert_eq!(p2.gpc_min_bad_ndiv, 190);
+        assert_eq!(p2.pending_restore_hbm, Some(74));
+        assert!(p2.pending_sysfs_sync);
         assert_eq!(p2.status, ProfileStatus::Calibrated);
         assert_eq!(p2.demotions, 2);
+    }
+
+    #[test]
+    fn parse_rejects_malformed_recovery_fields_and_bad_schema() {
+        let bad_testing = "schema_version = 1\n[dsn:1]\ntesting_ndiv = 82x\n";
+        assert_eq!(
+            ProfileStore::parse(bad_testing).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_domain = "schema_version = 1\n[dsn:1]\ntesting_domain = bogus\n";
+        assert_eq!(
+            ProfileStore::parse(bad_domain).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_min = "schema_version = 1\n[dsn:1]\nhbm_min_bad_ndiv = nope\n";
+        assert_eq!(
+            ProfileStore::parse(bad_min).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let bad_schema = "schema_version = 99\n";
+        assert_eq!(
+            ProfileStore::parse(bad_schema).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -571,6 +761,31 @@ mod tests {
         assert_eq!(prof.demotions, 1);
         assert!(!prof.is_gpc_allowed(190));
         assert!(prof.is_gpc_allowed(184));
+    }
+
+    #[test]
+    fn crash_breadcrumb_at_floor_does_not_restore_crashed_floor() {
+        let mut prof = GpuProfile::new_for_gpu(&sample_gpu());
+        prof.testing_domain = ClockDomain::Gpc;
+        prof.testing_ndiv = 172;
+        prof.status = ProfileStatus::Probing;
+
+        assert!(prof.reconcile_crash_breadcrumb(true));
+        assert_eq!(prof.gpc_min_bad_ndiv, 172);
+        assert_eq!(prof.gpc_ndiv, 0);
+        assert_eq!(prof.pending_restore_gpc, Some(0));
+        assert_eq!(prof.status, ProfileStatus::Failed);
+        assert!(!prof.is_gpc_allowed(172));
+
+        let mut prof_hbm = GpuProfile::new_for_gpu(&sample_gpu());
+        prof_hbm.testing_domain = ClockDomain::Hbm;
+        prof_hbm.testing_ndiv = 65;
+        assert!(prof_hbm.reconcile_crash_breadcrumb(true));
+        assert_eq!(prof_hbm.hbm_min_bad_ndiv, 65);
+        assert_eq!(prof_hbm.hbm_ndiv, 0);
+        assert_eq!(prof_hbm.pending_restore_hbm, Some(0));
+        assert_eq!(prof_hbm.status, ProfileStatus::Failed);
+        assert!(!prof_hbm.is_hbm_allowed(65));
     }
 
     #[test]

@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, reconcile_and_apply, run_watch_loop, LinuxBackend, TuneBackend,
+    calibrate_gpus, clear_sysfs_entries_for_profiles, reconcile_and_apply, run_watch_loop,
+    LinuxBackend, TuneBackend,
 };
-use nvdriver_tune::gpu::normalize_bdf;
+use nvdriver_tune::gpu::{normalize_bdf, GpuFamily};
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
 
 fn print_usage() {
@@ -89,12 +90,16 @@ fn cmd_status(state_path: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_reset(state_path: &Path, filter: Option<&str>) -> ExitCode {
-    let _lock = match StateLock::acquire(state_path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("nvdriver-tune: lock failed: {e}");
-            return ExitCode::FAILURE;
+fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode {
+    let _lock = if dry_run {
+        None
+    } else {
+        match StateLock::acquire(state_path) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("nvdriver-tune: lock failed: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     let mut store = match ProfileStore::load(state_path) {
@@ -104,14 +109,46 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mut backend = LinuxBackend::new(dry_run);
+    let discovered = backend.discover_gpus();
+    let mut removed_bdfs: Vec<(GpuFamily, String)> = Vec::new();
     let before = store.profiles.len();
     if let Some(target) = filter {
         let norm_bdf = normalize_bdf(target);
-        store
-            .profiles
-            .retain(|id, p| id != target && norm_bdf.as_deref().is_none_or(|b| p.last_bdf != b));
+        store.profiles.retain(|id, p| {
+            let matches = id == target || norm_bdf.as_deref().is_some_and(|b| p.last_bdf == b);
+            if matches {
+                removed_bdfs.push((p.family, p.last_bdf.clone()));
+            }
+            !matches
+        });
+        // Also retire any live sysfs entry for a matching discovered GPU even if no profile was saved.
+        for g in &discovered {
+            if g.id == target || norm_bdf.as_deref().is_some_and(|b| g.bdf == b) {
+                removed_bdfs.push((g.family, g.bdf.clone()));
+            }
+        }
     } else {
+        for p in store.profiles.values() {
+            removed_bdfs.push((p.family, p.last_bdf.clone()));
+        }
+        for g in &discovered {
+            removed_bdfs.push((g.family, g.bdf.clone()));
+        }
         store.profiles.clear();
+    }
+    if let Err(e) = clear_sysfs_entries_for_profiles(&mut backend, &removed_bdfs) {
+        eprintln!("nvdriver-tune: failed to clear live sysfs map entries: {e}");
+        return ExitCode::FAILURE;
+    }
+    let cleared = before.saturating_sub(store.profiles.len());
+    if dry_run {
+        println!(
+            "nvdriver-tune [dry-run]: would clear {} profile(s) from {}",
+            cleared,
+            state_path.display()
+        );
+        return ExitCode::SUCCESS;
     }
     if let Err(e) = store.save_atomic(state_path) {
         eprintln!("nvdriver-tune: save failed: {e}");
@@ -119,7 +156,7 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>) -> ExitCode {
     }
     println!(
         "nvdriver-tune: cleared {} profile(s) from {}",
-        before.saturating_sub(store.profiles.len()),
+        cleared,
         state_path.display()
     );
     ExitCode::SUCCESS
@@ -180,13 +217,17 @@ fn main() -> ExitCode {
 
     match cmd.as_str() {
         "status" => cmd_status(&state_path),
-        "reset" => cmd_reset(&state_path, filter_gpu.as_deref()),
+        "reset" => cmd_reset(&state_path, filter_gpu.as_deref(), dry_run),
         "apply" => {
-            let _lock = match StateLock::acquire(&state_path) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("nvdriver-tune: lock failed: {e}");
-                    return ExitCode::FAILURE;
+            let _lock = if dry_run {
+                None
+            } else {
+                match StateLock::acquire(&state_path) {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        eprintln!("nvdriver-tune: lock failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             };
             let mut store = match ProfileStore::load(&state_path) {
@@ -197,7 +238,8 @@ fn main() -> ExitCode {
                 }
             };
             let mut backend = LinuxBackend::new(dry_run);
-            match reconcile_and_apply(&mut backend, &mut store, Some(&state_path)) {
+            let persist_path = (!dry_run).then_some(state_path.as_path());
+            match reconcile_and_apply(&mut backend, &mut store, persist_path) {
                 Ok(rep) => {
                     eprintln!(
                         "nvdriver-tune: applied profiles for {} GPU(s) (reconciled {} crash breadcrumb(s))",
@@ -212,11 +254,15 @@ fn main() -> ExitCode {
             }
         }
         "calibrate" => {
-            let _lock = match StateLock::acquire(&state_path) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("nvdriver-tune: lock failed: {e}");
-                    return ExitCode::FAILURE;
+            let _lock = if dry_run {
+                None
+            } else {
+                match StateLock::acquire(&state_path) {
+                    Ok(l) => Some(l),
+                    Err(e) => {
+                        eprintln!("nvdriver-tune: lock failed: {e}");
+                        return ExitCode::FAILURE;
+                    }
                 }
             };
             let mut store = match ProfileStore::load(&state_path) {
@@ -227,10 +273,11 @@ fn main() -> ExitCode {
                 }
             };
             let mut backend = LinuxBackend::new(dry_run);
+            let persist_path = (!dry_run).then_some(state_path.as_path());
             match calibrate_gpus(
                 &mut backend,
                 &mut store,
-                Some(&state_path),
+                persist_path,
                 filter_gpu.as_deref(),
                 force,
             ) {
@@ -247,7 +294,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "watch" => match run_watch_loop(&state_path, dry_run) {
+        "watch" => match run_watch_loop(&state_path, dry_run, filter_gpu.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("nvdriver-tune: watch failed: {e}");

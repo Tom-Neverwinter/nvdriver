@@ -1,27 +1,54 @@
 //! Zero-link-dependency GPU microbenchmark engine (`dlopen("libcuda.so.1")` + embedded PTX).
 //!
 //! Launches short, interruptible HBM streaming-verify and SM local-register-file (LRF) FMA
-//! stress slices while checking for:
-//! - Any user process opening the GPU (immediate yield within one ~100 ms slice).
+//! stress slices with bounded event-polling synchronization while checking for:
+//! - Any user process opening the GPU (immediate yield, even while a slice is in flight).
+//! - Live clock telemetry verification so an unapplied/gated rung is never certified.
 //! - Data verification mismatches (silent bit flips).
 //! - NVML DRAM/SM ECC counter increments (via optional `dlopen("libnvidia-ml.so.1")`).
 //! - Kernel `/dev/kmsg` Xid 13/48/63/64/94/95 or HBM adaptive backoff events.
-//! - Thermal safety guard (`temp >= 80 C`).
+//! - Thermal safety guard (`temp >= 80 C` or missing telemetry).
 
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CString};
 use std::ptr;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::sys;
 
+/// Default SM stress iteration count per slice (~100 ms on GV100).
+pub const SM_PROBE_ITERS: u32 = 4096;
+/// Contractive FMA coefficient (`|alpha| < 0.75`) guaranteeing every accumulator stays strictly
+/// bounded inside `(-4.0, +4.0)` at all iteration counts.
+pub const SM_PROBE_ALPHA: f32 = -0.749_511_7;
+
+const CUDA_SUCCESS: c_int = 0;
+const CUDA_ERROR_NOT_READY: c_int = 600;
+const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
+const SLICE_TIMEOUT: Duration = Duration::from_secs(5);
+const SLICE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Outcome of probing a single `(domain, ndiv)` rung on a GPU.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProbeOutcome {
-    /// Rung completed cleanly with 0 mismatches, 0 ECC deltas, and 0 Xids.
+    /// Rung completed cleanly with verified clock readback, 0 mismatches, 0 ECC deltas, 0 Xids.
     Passed { metric: f32 },
-    /// Rung failed stability/integrity (ECC delta, Xid, mismatch, or CUDA error).
+    /// Rung failed stability/integrity (ECC delta, Xid, checksum mismatch, or runtime CUDA error).
     Failed { reason: String },
-    /// Another process opened the GPU mid-probe; abort cleanly without marking the rung bad.
+    /// Benchmark setup failed before launching slices (`cuInit`, PTX load, allocation).
+    /// Callers restore the previous setting without blacklisting the rung.
+    SetupError { reason: String },
+    /// The requested clock rung was not confirmed by live hwmon telemetry (gated/deferred/capped).
+    /// Callers restore without certifying or blacklisting the rung.
+    ClockNotApplied {
+        requested_mhz: f32,
+        observed_mhz: Option<u32>,
+    },
+    /// A launched CUDA slice exceeded the bounded synchronization deadline.
+    TimedOut { reason: String },
+    /// Another process opened the GPU or thermal/telemetry guard triggered; abort without blacklisting.
     YieldedBusy,
     /// `libcuda.so.1` is unavailable on this host; skip synthetic probes gracefully.
     Unavailable,
@@ -97,9 +124,9 @@ DONE:
 
 /// Embedded PTX 6.0 SM Local Register File (LRF) + FMA stress kernel (`sm_60`+).
 ///
-/// Keeps 16 live `.reg .f32` accumulators active across `iters` tightly unrolled `fma.rn.f32`
-/// rounds (64 FLOPs per iteration per thread) and stores a deterministic checksum per thread so
-/// any LRF bit flip or SM ALU corruption is caught immediately.
+/// Keeps 16 live `.reg .f32` accumulators active across `iters` tightly unrolled contractive
+/// `fma.rn.f32` rounds (64 FLOPs per iteration per thread) and stores a deterministic finite
+/// checksum per thread so any LRF bit flip or SM ALU corruption is caught immediately.
 pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
 .target sm_60
 .address_size 64
@@ -118,14 +145,17 @@ pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
     ld.param.u64 %rd1, [p_out];
     ld.param.u32 %r1,  [p_iters];
     ld.param.f32 %f18, [p_alpha];
+    neg.f32 %f17, %f18;
 
     mov.u32 %r2, %ctaid.x;
     mov.u32 %r3, %ntid.x;
     mov.u32 %r4, %tid.x;
     mad.lo.u32 %r5, %r2, %r3, %r4;
 
-    cvt.rn.f32.u32 %f19, %r4;
-    mul.rn.f32 %f19, %f19, 0f3B800000; // * (1/256)
+    add.u32 %r2, %r4, 1;
+    cvt.rn.f32.u32 %f19, %r2;
+    mul.rn.f32 %f19, %f19, 0f3B800000; // (tid + 1) / 256 in (0, 1]
+    neg.f32 %f16, %f19;
 
     mov.f32 %f0,  %f19;
     add.rn.f32 %f1,  %f0,  0f3D000000;
@@ -149,39 +179,40 @@ LOOP:
     setp.ge.u32 %p1, %r2, %r1;
     @%p1 bra STORE;
 
-    fma.rn.f32 %f0,  %f0,  %f18, %f1;
-    fma.rn.f32 %f1,  %f1,  %f18, %f2;
-    fma.rn.f32 %f2,  %f2,  %f18, %f3;
-    fma.rn.f32 %f3,  %f3,  %f18, %f4;
-    fma.rn.f32 %f4,  %f4,  %f18, %f5;
-    fma.rn.f32 %f5,  %f5,  %f18, %f6;
-    fma.rn.f32 %f6,  %f6,  %f18, %f7;
-    fma.rn.f32 %f7,  %f7,  %f18, %f8;
-    fma.rn.f32 %f8,  %f8,  %f18, %f9;
-    fma.rn.f32 %f9,  %f9,  %f18, %f10;
-    fma.rn.f32 %f10, %f10, %f18, %f11;
-    fma.rn.f32 %f11, %f11, %f18, %f12;
-    fma.rn.f32 %f12, %f12, %f18, %f13;
-    fma.rn.f32 %f13, %f13, %f18, %f14;
-    fma.rn.f32 %f14, %f14, %f18, %f15;
-    fma.rn.f32 %f15, %f15, %f18, %f0;
+    // Contractive bidirectional chain: |f| <= 4.0 and |f18| < 0.75, |f19| <= 1.0 => |next| < 4.0.
+    fma.rn.f32 %f0,  %f1,  %f18, %f19;
+    fma.rn.f32 %f1,  %f2,  %f18, %f19;
+    fma.rn.f32 %f2,  %f3,  %f18, %f19;
+    fma.rn.f32 %f3,  %f4,  %f18, %f19;
+    fma.rn.f32 %f4,  %f5,  %f18, %f19;
+    fma.rn.f32 %f5,  %f6,  %f18, %f19;
+    fma.rn.f32 %f6,  %f7,  %f18, %f19;
+    fma.rn.f32 %f7,  %f8,  %f18, %f19;
+    fma.rn.f32 %f8,  %f9,  %f18, %f19;
+    fma.rn.f32 %f9,  %f10, %f18, %f19;
+    fma.rn.f32 %f10, %f11, %f18, %f19;
+    fma.rn.f32 %f11, %f12, %f18, %f19;
+    fma.rn.f32 %f12, %f13, %f18, %f19;
+    fma.rn.f32 %f13, %f14, %f18, %f19;
+    fma.rn.f32 %f14, %f15, %f18, %f19;
+    fma.rn.f32 %f15, %f0,  %f18, %f19;
 
-    fma.rn.f32 %f0,  %f0,  %f18, %f15;
-    fma.rn.f32 %f1,  %f1,  %f18, %f0;
-    fma.rn.f32 %f2,  %f2,  %f18, %f1;
-    fma.rn.f32 %f3,  %f3,  %f18, %f2;
-    fma.rn.f32 %f4,  %f4,  %f18, %f3;
-    fma.rn.f32 %f5,  %f5,  %f18, %f4;
-    fma.rn.f32 %f6,  %f6,  %f18, %f5;
-    fma.rn.f32 %f7,  %f7,  %f18, %f6;
-    fma.rn.f32 %f8,  %f8,  %f18, %f7;
-    fma.rn.f32 %f9,  %f9,  %f18, %f8;
-    fma.rn.f32 %f10, %f10, %f18, %f9;
-    fma.rn.f32 %f11, %f11, %f18, %f10;
-    fma.rn.f32 %f12, %f12, %f18, %f11;
-    fma.rn.f32 %f13, %f13, %f18, %f12;
-    fma.rn.f32 %f14, %f14, %f18, %f13;
-    fma.rn.f32 %f15, %f15, %f18, %f14;
+    fma.rn.f32 %f0,  %f15, %f17, %f16;
+    fma.rn.f32 %f1,  %f0,  %f17, %f16;
+    fma.rn.f32 %f2,  %f1,  %f17, %f16;
+    fma.rn.f32 %f3,  %f2,  %f17, %f16;
+    fma.rn.f32 %f4,  %f3,  %f17, %f16;
+    fma.rn.f32 %f5,  %f4,  %f17, %f16;
+    fma.rn.f32 %f6,  %f5,  %f17, %f16;
+    fma.rn.f32 %f7,  %f6,  %f17, %f16;
+    fma.rn.f32 %f8,  %f7,  %f17, %f16;
+    fma.rn.f32 %f9,  %f8,  %f17, %f16;
+    fma.rn.f32 %f10, %f9,  %f17, %f16;
+    fma.rn.f32 %f11, %f10, %f17, %f16;
+    fma.rn.f32 %f12, %f11, %f17, %f16;
+    fma.rn.f32 %f13, %f12, %f17, %f16;
+    fma.rn.f32 %f14, %f13, %f17, %f16;
+    fma.rn.f32 %f15, %f14, %f17, %f16;
 
     add.u32 %r2, %r2, 1;
     bra LOOP;
@@ -210,13 +241,81 @@ STORE:
 }
 "#;
 
+/// Exact IEEE-754 single-rounding FMA reference model for `sm_lrf_fma_stress` lane `tid`.
+pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> f32 {
+    let f18 = alpha;
+    let f17 = -alpha;
+    let f19 = ((tid + 1) as f32) * (1.0f32 / 256.0f32);
+    let f16 = -f19;
+    let step = f32::from_bits(0x3D00_0000); // 1/32 = 0.03125
+    let mut f = [0.0f32; 16];
+    f[0] = f19;
+    for i in 1..16 {
+        f[i] = f[i - 1] + step;
+    }
+    for _ in 0..iters {
+        for i in 0..15 {
+            f[i] = f[i + 1].mul_add(f18, f19);
+        }
+        f[15] = f[0].mul_add(f18, f19);
+
+        f[0] = f[15].mul_add(f17, f16);
+        for i in 1..16 {
+            f[i] = f[i - 1].mul_add(f17, f16);
+        }
+    }
+    let a = (f[0] + f[1]) + (f[2] + f[3]);
+    let b = (f[4] + f[5]) + (f[6] + f[7]);
+    let c = (f[8] + f[9]) + (f[10] + f[11]);
+    let d = (f[12] + f[13]) + (f[14] + f[15]);
+    (a + b) + (c + d)
+}
+
+/// RAII guard for a `dlopen` handle so partial initialization errors always call `dlclose`.
+struct DlHandle(*mut c_void);
+
+unsafe impl Send for DlHandle {}
+unsafe impl Sync for DlHandle {}
+
+impl DlHandle {
+    fn open(name: &std::ffi::CStr) -> Option<Self> {
+        let ptr = unsafe { sys::dlopen(name.as_ptr(), sys::RTLD_LAZY | sys::RTLD_LOCAL) };
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+
+    unsafe fn load_sym<T: Copy>(&self, name: &[u8]) -> Option<T> {
+        let ptr = unsafe { sys::dlsym(self.0, name.as_ptr().cast::<c_char>()) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(unsafe { std::mem::transmute_copy(&ptr) })
+    }
+}
+
+impl Drop for DlHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                sys::dlclose(self.0);
+            }
+        }
+    }
+}
+
 type CuHandle = *mut c_void;
 type CuInitFn = unsafe extern "C" fn(c_uint) -> c_int;
 type CuDevByBusFn = unsafe extern "C" fn(*mut c_int, *const c_char) -> c_int;
 type CuDevAttrFn = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 type CuCtxCreateFn = unsafe extern "C" fn(*mut CuHandle, c_uint, c_int) -> c_int;
 type CuCtxDestroyFn = unsafe extern "C" fn(CuHandle) -> c_int;
-type CuCtxSyncFn = unsafe extern "C" fn() -> c_int;
+type CuEventCreateFn = unsafe extern "C" fn(*mut CuHandle, c_uint) -> c_int;
+type CuEventDestroyFn = unsafe extern "C" fn(CuHandle) -> c_int;
+type CuEventRecordFn = unsafe extern "C" fn(CuHandle, CuHandle) -> c_int;
+type CuEventQueryFn = unsafe extern "C" fn(CuHandle) -> c_int;
 type CuModLoadDataFn = unsafe extern "C" fn(*mut CuHandle, *const c_void) -> c_int;
 type CuModUnloadFn = unsafe extern "C" fn(CuHandle) -> c_int;
 type CuModGetFn = unsafe extern "C" fn(*mut CuHandle, CuHandle, *const c_char) -> c_int;
@@ -241,13 +340,16 @@ type CuLaunchKernelFn = unsafe extern "C" fn(
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 
 struct CudaApi {
-    lib: *mut c_void,
+    _lib: DlHandle,
     cu_init: CuInitFn,
     cu_dev_by_bus: CuDevByBusFn,
     cu_dev_attr: CuDevAttrFn,
     cu_ctx_create: CuCtxCreateFn,
     cu_ctx_destroy: CuCtxDestroyFn,
-    cu_ctx_sync: CuCtxSyncFn,
+    cu_event_create: CuEventCreateFn,
+    cu_event_destroy: CuEventDestroyFn,
+    cu_event_record: CuEventRecordFn,
+    cu_event_query: CuEventQueryFn,
     cu_mod_load_data: CuModLoadDataFn,
     cu_mod_unload: CuModUnloadFn,
     cu_mod_get_fn: CuModGetFn,
@@ -258,56 +360,32 @@ struct CudaApi {
     cu_launch_kernel: CuLaunchKernelFn,
 }
 
-unsafe fn load_sym<T: Copy>(lib: *mut c_void, name: &[u8]) -> Option<T> {
-    let ptr = unsafe { sys::dlsym(lib, name.as_ptr().cast::<c_char>()) };
-    if ptr.is_null() {
-        return None;
-    }
-    Some(unsafe { std::mem::transmute_copy(&ptr) })
-}
-
 impl CudaApi {
-    fn open() -> Option<Self> {
-        let lib =
-            unsafe { sys::dlopen(c"libcuda.so.1".as_ptr(), sys::RTLD_LAZY | sys::RTLD_LOCAL) };
-        if lib.is_null() {
-            return None;
-        }
+    fn open() -> Option<Arc<Self>> {
+        let lib = DlHandle::open(c"libcuda.so.1")?;
         let api = unsafe {
-            Some(Self {
-                lib,
-                cu_init: load_sym(lib, b"cuInit\0")?,
-                cu_dev_by_bus: load_sym(lib, b"cuDeviceGetByPCIBusId\0")?,
-                cu_dev_attr: load_sym(lib, b"cuDeviceGetAttribute\0")?,
-                cu_ctx_create: load_sym(lib, b"cuCtxCreate_v2\0")?,
-                cu_ctx_destroy: load_sym(lib, b"cuCtxDestroy_v2\0")?,
-                cu_ctx_sync: load_sym(lib, b"cuCtxSynchronize\0")?,
-                cu_mod_load_data: load_sym(lib, b"cuModuleLoadData\0")?,
-                cu_mod_unload: load_sym(lib, b"cuModuleUnload\0")?,
-                cu_mod_get_fn: load_sym(lib, b"cuModuleGetFunction\0")?,
-                cu_mem_alloc: load_sym(lib, b"cuMemAlloc_v2\0")?,
-                cu_mem_free: load_sym(lib, b"cuMemFree_v2\0")?,
-                cu_memset_d32: load_sym(lib, b"cuMemsetD32_v2\0")?,
-                cu_memcpy_dtoh: load_sym(lib, b"cuMemcpyDtoH_v2\0")?,
-                cu_launch_kernel: load_sym(lib, b"cuLaunchKernel\0")?,
-            })
+            Self {
+                cu_init: lib.load_sym(b"cuInit\0")?,
+                cu_dev_by_bus: lib.load_sym(b"cuDeviceGetByPCIBusId\0")?,
+                cu_dev_attr: lib.load_sym(b"cuDeviceGetAttribute\0")?,
+                cu_ctx_create: lib.load_sym(b"cuCtxCreate_v2\0")?,
+                cu_ctx_destroy: lib.load_sym(b"cuCtxDestroy_v2\0")?,
+                cu_event_create: lib.load_sym(b"cuEventCreate\0")?,
+                cu_event_destroy: lib.load_sym(b"cuEventDestroy_v2\0")?,
+                cu_event_record: lib.load_sym(b"cuEventRecord\0")?,
+                cu_event_query: lib.load_sym(b"cuEventQuery\0")?,
+                cu_mod_load_data: lib.load_sym(b"cuModuleLoadData\0")?,
+                cu_mod_unload: lib.load_sym(b"cuModuleUnload\0")?,
+                cu_mod_get_fn: lib.load_sym(b"cuModuleGetFunction\0")?,
+                cu_mem_alloc: lib.load_sym(b"cuMemAlloc_v2\0")?,
+                cu_mem_free: lib.load_sym(b"cuMemFree_v2\0")?,
+                cu_memset_d32: lib.load_sym(b"cuMemsetD32_v2\0")?,
+                cu_memcpy_dtoh: lib.load_sym(b"cuMemcpyDtoH_v2\0")?,
+                cu_launch_kernel: lib.load_sym(b"cuLaunchKernel\0")?,
+                _lib: lib,
+            }
         };
-        if api.is_none() {
-            unsafe {
-                sys::dlclose(lib);
-            }
-        }
-        api
-    }
-}
-
-impl Drop for CudaApi {
-    fn drop(&mut self) {
-        if !self.lib.is_null() {
-            unsafe {
-                sys::dlclose(self.lib);
-            }
-        }
+        Some(Arc::new(api))
     }
 }
 
@@ -318,51 +396,59 @@ type NvmlDevByBusFn = unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c
 type NvmlTotalEccFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_ulonglong) -> c_int;
 
 /// Snapshot of volatile single-bit + double-bit ECC counters from NVML (when installed).
+/// Each counter tracks its own validity (`Option<u64>`) so a failed read is never treated as 0.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EccSnapshot {
-    pub corrected: u64,
-    pub uncorrected: u64,
+    pub corrected: Option<u64>,
+    pub uncorrected: Option<u64>,
+}
+
+impl EccSnapshot {
+    /// Returns `Some((sbe_delta, dbe_delta))` only when at least one counter succeeded on BOTH
+    /// baseline and follow-up reads and strictly increased.
+    pub fn delta_against(&self, before: &Self) -> Option<(u64, u64)> {
+        let sbe = match (before.corrected, self.corrected) {
+            (Some(b), Some(a)) if a > b => a - b,
+            _ => 0,
+        };
+        let dbe = match (before.uncorrected, self.uncorrected) {
+            (Some(b), Some(a)) if a > b => a - b,
+            _ => 0,
+        };
+        if sbe > 0 || dbe > 0 {
+            Some((sbe, dbe))
+        } else {
+            None
+        }
+    }
 }
 
 struct NvmlApi {
-    lib: *mut c_void,
     shutdown: NvmlShutdownFn,
     dev_by_bus: NvmlDevByBusFn,
     total_ecc: NvmlTotalEccFn,
+    // Dropped AFTER `Drop::drop` calls `shutdown`.
+    _lib: DlHandle,
 }
 
 impl NvmlApi {
     fn open() -> Option<Self> {
-        let lib = unsafe {
-            sys::dlopen(
-                c"libnvidia-ml.so.1".as_ptr(),
-                sys::RTLD_LAZY | sys::RTLD_LOCAL,
-            )
-        };
-        if lib.is_null() {
+        let lib = DlHandle::open(c"libnvidia-ml.so.1")?;
+        let init: NvmlInitFn = unsafe { lib.load_sym(b"nvmlInit_v2\0")? };
+        let shutdown: NvmlShutdownFn = unsafe { lib.load_sym(b"nvmlShutdown\0")? };
+        let dev_by_bus: NvmlDevByBusFn =
+            unsafe { lib.load_sym(b"nvmlDeviceGetHandleByPciBusId_v2\0")? };
+        let total_ecc: NvmlTotalEccFn = unsafe { lib.load_sym(b"nvmlDeviceGetTotalEccErrors\0")? };
+        if unsafe { init() } != 0 {
+            // `lib` drops here and calls `dlclose`.
             return None;
         }
-        let res = unsafe {
-            let init: NvmlInitFn = load_sym(lib, b"nvmlInit_v2\0")?;
-            let shutdown: NvmlShutdownFn = load_sym(lib, b"nvmlShutdown\0")?;
-            let dev_by_bus: NvmlDevByBusFn = load_sym(lib, b"nvmlDeviceGetHandleByPciBusId_v2\0")?;
-            let total_ecc: NvmlTotalEccFn = load_sym(lib, b"nvmlDeviceGetTotalEccErrors\0")?;
-            if init() != 0 {
-                return None;
-            }
-            Some(Self {
-                lib,
-                shutdown,
-                dev_by_bus,
-                total_ecc,
-            })
-        };
-        if res.is_none() {
-            unsafe {
-                sys::dlclose(lib);
-            }
-        }
-        res
+        Some(Self {
+            shutdown,
+            dev_by_bus,
+            total_ecc,
+            _lib: lib,
+        })
     }
 
     fn read_volatile_ecc(&self, bdf: &str) -> Option<EccSnapshot> {
@@ -380,8 +466,8 @@ impl NvmlApi {
             return None;
         }
         Some(EccSnapshot {
-            corrected: if rc0 == 0 { sbe } else { 0 },
-            uncorrected: if rc1 == 0 { dbe } else { 0 },
+            corrected: (rc0 == 0).then_some(sbe),
+            uncorrected: (rc1 == 0).then_some(dbe),
         })
     }
 }
@@ -390,81 +476,28 @@ impl Drop for NvmlApi {
     fn drop(&mut self) {
         unsafe {
             (self.shutdown)();
-            sys::dlclose(self.lib);
         }
     }
 }
 
-struct CuContextGuard<'a> {
-    api: &'a CudaApi,
+struct TeardownHandles {
+    api: Arc<CudaApi>,
     ctx: CuHandle,
     module: CuHandle,
+    event: CuHandle,
     bufs: Vec<u64>,
 }
 
-impl<'a> CuContextGuard<'a> {
-    fn create(api: &'a CudaApi, bdf: &str) -> Result<(Self, i32), String> {
-        let st = unsafe { (api.cu_init)(0) };
-        if st != 0 {
-            return Err(format!("cuInit failed: {st}"));
-        }
-        let c_bdf = CString::new(bdf).map_err(|_| "invalid BDF".to_string())?;
-        let mut dev: c_int = 0;
-        let st = unsafe { (api.cu_dev_by_bus)(&mut dev, c_bdf.as_ptr()) };
-        if st != 0 {
-            return Err(format!("cuDeviceGetByPCIBusId({bdf}) failed: {st}"));
-        }
-        let mut sm_count: c_int = 16;
-        let _ = unsafe {
-            (api.cu_dev_attr)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
-        };
-        let mut ctx: CuHandle = ptr::null_mut();
-        let st = unsafe { (api.cu_ctx_create)(&mut ctx, 0, dev) };
-        if st != 0 {
-            return Err(format!("cuCtxCreate_v2 failed: {st}"));
-        }
-        Ok((
-            Self {
-                api,
-                ctx,
-                module: ptr::null_mut(),
-                bufs: Vec::new(),
-            },
-            sm_count.max(1),
-        ))
-    }
+// Ownership of the CUDA handles is exclusively transferred to the teardown thread after the probe
+// stops touching them.
+unsafe impl Send for TeardownHandles {}
 
-    fn load_ptx(&mut self, ptx: &str, entry: &str) -> Result<CuHandle, String> {
-        let c_ptx = CString::new(ptx).map_err(|_| "PTX contains NUL".to_string())?;
-        let mut module: CuHandle = ptr::null_mut();
-        let st = unsafe { (self.api.cu_mod_load_data)(&mut module, c_ptx.as_ptr().cast()) };
-        if st != 0 {
-            return Err(format!("cuModuleLoadData failed: {st}"));
-        }
-        self.module = module;
-        let c_entry = CString::new(entry).map_err(|_| "invalid entry".to_string())?;
-        let mut func: CuHandle = ptr::null_mut();
-        let st = unsafe { (self.api.cu_mod_get_fn)(&mut func, module, c_entry.as_ptr()) };
-        if st != 0 {
-            return Err(format!("cuModuleGetFunction({entry}) failed: {st}"));
-        }
-        Ok(func)
-    }
-
-    fn alloc(&mut self, bytes: usize) -> Result<u64, String> {
-        let mut ptr_dev = 0u64;
-        let st = unsafe { (self.api.cu_mem_alloc)(&mut ptr_dev, bytes) };
-        if st != 0 {
-            return Err(format!("cuMemAlloc_v2({bytes}) failed: {st}"));
-        }
-        self.bufs.push(ptr_dev);
-        Ok(ptr_dev)
-    }
-}
-
-impl Drop for CuContextGuard<'_> {
-    fn drop(&mut self) {
+impl TeardownHandles {
+    fn destroy(mut self) {
         unsafe {
+            if !self.event.is_null() {
+                let _ = (self.api.cu_event_destroy)(self.event);
+            }
             for b in self.bufs.drain(..) {
                 let _ = (self.api.cu_mem_free)(b);
             }
@@ -478,18 +511,194 @@ impl Drop for CuContextGuard<'_> {
     }
 }
 
-/// Runs the HBM streaming write+verify probe on `bdf` for `duration` (e.g. 1.5 s).
-/// Calls `check_abort()` between every ~100 ms slice; returns `Some(reason)` to fail or
-/// `ProbeOutcome::YieldedBusy` when `is_busy()` becomes true.
-pub fn run_hbm_probe<FBusy, FFault>(
+struct CuContextGuard {
+    api: Arc<CudaApi>,
+    ctx: CuHandle,
+    module: CuHandle,
+    event: CuHandle,
+    bufs: Vec<u64>,
+    timed_out: bool,
+}
+
+impl CuContextGuard {
+    fn create(api: Arc<CudaApi>, bdf: &str) -> Result<(Self, i32), String> {
+        let st = unsafe { (api.cu_init)(0) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuInit failed: {st}"));
+        }
+        let c_bdf = CString::new(bdf).map_err(|_| "invalid BDF".to_string())?;
+        let mut dev: c_int = 0;
+        let st = unsafe { (api.cu_dev_by_bus)(&mut dev, c_bdf.as_ptr()) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuDeviceGetByPCIBusId({bdf}) failed: {st}"));
+        }
+        let mut sm_count: c_int = 16;
+        let _ = unsafe {
+            (api.cu_dev_attr)(&mut sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)
+        };
+        let mut ctx: CuHandle = ptr::null_mut();
+        let st = unsafe { (api.cu_ctx_create)(&mut ctx, 0, dev) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuCtxCreate_v2 failed: {st}"));
+        }
+        let mut guard = Self {
+            api,
+            ctx,
+            module: ptr::null_mut(),
+            event: ptr::null_mut(),
+            bufs: Vec::new(),
+            timed_out: false,
+        };
+        let mut ev: CuHandle = ptr::null_mut();
+        let st = unsafe { (guard.api.cu_event_create)(&mut ev, CU_EVENT_DISABLE_TIMING) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuEventCreate failed: {st}"));
+        }
+        guard.event = ev;
+        Ok((guard, sm_count.max(1)))
+    }
+
+    fn load_ptx(&mut self, ptx: &str, entry: &str) -> Result<CuHandle, String> {
+        let c_ptx = CString::new(ptx).map_err(|_| "PTX contains NUL".to_string())?;
+        let mut module: CuHandle = ptr::null_mut();
+        let st = unsafe { (self.api.cu_mod_load_data)(&mut module, c_ptx.as_ptr().cast()) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuModuleLoadData failed: {st}"));
+        }
+        self.module = module;
+        let c_entry = CString::new(entry).map_err(|_| "invalid entry".to_string())?;
+        let mut func: CuHandle = ptr::null_mut();
+        let st = unsafe { (self.api.cu_mod_get_fn)(&mut func, module, c_entry.as_ptr()) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuModuleGetFunction({entry}) failed: {st}"));
+        }
+        Ok(func)
+    }
+
+    fn alloc(&mut self, bytes: usize) -> Result<u64, String> {
+        let mut ptr_dev = 0u64;
+        let st = unsafe { (self.api.cu_mem_alloc)(&mut ptr_dev, bytes) };
+        if st != CUDA_SUCCESS {
+            return Err(format!("cuMemAlloc_v2({bytes}) failed: {st}"));
+        }
+        self.bufs.push(ptr_dev);
+        Ok(ptr_dev)
+    }
+
+    /// Bounded event-polling wait on the default stream so a stalled kernel cannot wedge the
+    /// watcher or hold `StateLock` indefinitely, while checking busy/fault/clock mid-slice.
+    fn wait_slice_bounded<FBusy, FFault, FClock>(
+        &mut self,
+        label: &str,
+        is_busy: &mut FBusy,
+        check_fault: &mut FFault,
+        sample_clock: &mut FClock,
+    ) -> Result<(), ProbeOutcome>
+    where
+        FBusy: FnMut() -> bool,
+        FFault: FnMut() -> Option<String>,
+        FClock: FnMut(),
+    {
+        let st = unsafe { (self.api.cu_event_record)(self.event, ptr::null_mut()) };
+        if st != CUDA_SUCCESS {
+            return Err(ProbeOutcome::Failed {
+                reason: format!("cuEventRecord({label}) failed: {st}"),
+            });
+        }
+        let deadline = Instant::now() + SLICE_TIMEOUT;
+        loop {
+            let st = unsafe { (self.api.cu_event_query)(self.event) };
+            match st {
+                CUDA_SUCCESS => {
+                    sample_clock();
+                    return Ok(());
+                }
+                CUDA_ERROR_NOT_READY => {
+                    sample_clock();
+                    if let Some(reason) = check_fault() {
+                        return Err(ProbeOutcome::Failed { reason });
+                    }
+                    if is_busy() {
+                        return Err(ProbeOutcome::YieldedBusy);
+                    }
+                    if Instant::now() >= deadline {
+                        self.timed_out = true;
+                        return Err(ProbeOutcome::TimedOut {
+                            reason: format!(
+                                "{label} slice exceeded {} s synchronization deadline",
+                                SLICE_TIMEOUT.as_secs()
+                            ),
+                        });
+                    }
+                    thread::sleep(SLICE_POLL_INTERVAL);
+                }
+                other => {
+                    return Err(ProbeOutcome::Failed {
+                        reason: format!("cuEventQuery({label}) failed: {other}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CuContextGuard {
+    fn drop(&mut self) {
+        let handles = TeardownHandles {
+            api: Arc::clone(&self.api),
+            ctx: std::mem::replace(&mut self.ctx, ptr::null_mut()),
+            module: std::mem::replace(&mut self.module, ptr::null_mut()),
+            event: std::mem::replace(&mut self.event, ptr::null_mut()),
+            bufs: std::mem::take(&mut self.bufs),
+        };
+        if self.timed_out {
+            // Bound teardown wait so a wedged driver call cannot block the watcher/profile lock.
+            let (tx, rx) = mpsc::channel();
+            if thread::Builder::new()
+                .name("nvdriver-tune-cu-teardown".into())
+                .spawn(move || {
+                    handles.destroy();
+                    let _ = tx.send(());
+                })
+                .is_ok()
+            {
+                let _ = rx.recv_timeout(TEARDOWN_TIMEOUT);
+            }
+            return;
+        }
+        handles.destroy();
+    }
+}
+
+fn check_ecc_delta(
+    nvml: Option<&NvmlApi>,
+    bdf: &str,
+    ecc_before: Option<EccSnapshot>,
+    label: &str,
+) -> Option<ProbeOutcome> {
+    let before = ecc_before?;
+    let after = nvml?.read_volatile_ecc(bdf)?;
+    let (sbe, dbe) = after.delta_against(&before)?;
+    Some(ProbeOutcome::Failed {
+        reason: format!("{label} ECC delta (+{sbe} corrected, +{dbe} uncorrected)"),
+    })
+}
+
+/// Runs the HBM streaming write+verify probe on `bdf` for `duration` (e.g. 1.5 s), verifying
+/// that live `read_mem_clock_mhz()` matches `expected_mhz` within `clock_tol_mhz`.
+pub fn run_hbm_probe<FBusy, FFault, FClk>(
     bdf: &str,
     duration: Duration,
+    expected_mhz: f32,
+    clock_tol_mhz: f32,
     mut is_busy: FBusy,
     mut check_fault: FFault,
+    mut read_mem_clock_mhz: FClk,
 ) -> ProbeOutcome
 where
     FBusy: FnMut() -> bool,
     FFault: FnMut() -> Option<String>,
+    FClk: FnMut() -> Option<u32>,
 {
     let Some(cuda) = CudaApi::open() else {
         return ProbeOutcome::Unavailable;
@@ -497,13 +706,13 @@ where
     let nvml = NvmlApi::open();
     let ecc_before = nvml.as_ref().and_then(|n| n.read_volatile_ecc(bdf));
 
-    let (mut guard, sm_count) = match CuContextGuard::create(&cuda, bdf) {
+    let (mut guard, sm_count) = match CuContextGuard::create(Arc::clone(&cuda), bdf) {
         Ok(v) => v,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
     let func = match guard.load_ptx(PTX_HBM_STREAM_VERIFY, "hbm_stream_verify") {
         Ok(f) => f,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
 
     // 128 MiB streaming buffer (33,554,432 u32 words) + 4-byte error counter.
@@ -511,11 +720,11 @@ where
     let buf_bytes = (n_words as usize) * 4;
     let mut d_buf = match guard.alloc(buf_bytes) {
         Ok(p) => p,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
     let mut d_err = match guard.alloc(4) {
         Ok(p) => p,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
     let blocks = (sm_count as u32).saturating_mul(16).max(64);
     let threads = 256u32;
@@ -524,6 +733,8 @@ where
     let mut total_bytes: u64 = 0;
     let mut seed: u32 = 0x5631_3030;
     let mut passes = 0u32;
+    let mut clock_matched = false;
+    let mut last_clock_mhz: Option<u32> = None;
 
     while passes < 2 || start.elapsed() < duration {
         if is_busy() {
@@ -533,7 +744,7 @@ where
             return ProbeOutcome::Failed { reason };
         }
         let st = unsafe { (cuda.cu_memset_d32)(d_err, 0, 1) };
-        if st != 0 {
+        if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
                 reason: format!("cuMemsetD32 failed: {st}"),
             };
@@ -564,21 +775,27 @@ where
                     ptr::null_mut(),
                 )
             };
-            if st != 0 {
+            if st != CUDA_SUCCESS {
                 return ProbeOutcome::Failed {
                     reason: format!("cuLaunchKernel(hbm) failed: {st}"),
                 };
             }
         }
-        let st = unsafe { (cuda.cu_ctx_sync)() };
-        if st != 0 {
-            return ProbeOutcome::Failed {
-                reason: format!("cuCtxSynchronize(hbm) failed: {st}"),
-            };
+        if let Err(outcome) =
+            guard.wait_slice_bounded("hbm", &mut is_busy, &mut check_fault, &mut || {
+                if let Some(clk) = read_mem_clock_mhz() {
+                    last_clock_mhz = Some(clk);
+                    if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
+                        clock_matched = true;
+                    }
+                }
+            })
+        {
+            return outcome;
         }
         let mut errs: u32 = 0;
         let st = unsafe { (cuda.cu_memcpy_dtoh)((&raw mut errs).cast(), d_err, 4) };
-        if st != 0 {
+        if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
                 reason: format!("cuMemcpyDtoH(err) failed: {st}"),
             };
@@ -588,19 +805,8 @@ where
                 reason: format!("HBM verify detected {errs} corrupted words"),
             };
         }
-        if let (Some(before), Some(after)) = (
-            ecc_before,
-            nvml.as_ref().and_then(|n| n.read_volatile_ecc(bdf)),
-        ) {
-            if after.corrected > before.corrected || after.uncorrected > before.uncorrected {
-                return ProbeOutcome::Failed {
-                    reason: format!(
-                        "HBM ECC delta (+{} corrected, +{} uncorrected)",
-                        after.corrected.saturating_sub(before.corrected),
-                        after.uncorrected.saturating_sub(before.uncorrected),
-                    ),
-                };
-            }
+        if let Some(fail) = check_ecc_delta(nvml.as_ref(), bdf, ecc_before, "HBM") {
+            return fail;
         }
         // Each pass writes 128 MiB + reads 128 MiB = 256 MiB.
         total_bytes = total_bytes.saturating_add((buf_bytes as u64) * 2);
@@ -611,21 +817,43 @@ where
     if let Some(reason) = check_fault() {
         return ProbeOutcome::Failed { reason };
     }
+    if is_busy() {
+        return ProbeOutcome::YieldedBusy;
+    }
+    if let Some(clk) = read_mem_clock_mhz() {
+        last_clock_mhz = Some(clk);
+        if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
+            clock_matched = true;
+        }
+    }
+    if !clock_matched
+        || last_clock_mhz.is_none_or(|c| (c as f32 - expected_mhz).abs() > clock_tol_mhz)
+    {
+        return ProbeOutcome::ClockNotApplied {
+            requested_mhz: expected_mhz,
+            observed_mhz: last_clock_mhz,
+        };
+    }
     let secs = start.elapsed().as_secs_f64().max(1e-6);
     let gbps = (total_bytes as f64 / 1e9 / secs) as f32;
     ProbeOutcome::Passed { metric: gbps }
 }
 
-/// Runs the SM local-register-file + FMA stress probe on `bdf` for `duration` (e.g. 2.0 s).
-pub fn run_sm_probe<FBusy, FFault>(
+/// Runs the SM local-register-file + FMA stress probe on `bdf` for `duration` (e.g. 2.0 s),
+/// verifying that active `read_gpc_clock_mhz()` matches `expected_mhz` within `clock_tol_mhz`.
+pub fn run_sm_probe<FBusy, FFault, FClk>(
     bdf: &str,
     duration: Duration,
+    expected_mhz: f32,
+    clock_tol_mhz: f32,
     mut is_busy: FBusy,
     mut check_fault: FFault,
+    mut read_gpc_clock_mhz: FClk,
 ) -> ProbeOutcome
 where
     FBusy: FnMut() -> bool,
     FFault: FnMut() -> Option<String>,
+    FClk: FnMut() -> Option<u32>,
 {
     let Some(cuda) = CudaApi::open() else {
         return ProbeOutcome::Unavailable;
@@ -633,13 +861,13 @@ where
     let nvml = NvmlApi::open();
     let ecc_before = nvml.as_ref().and_then(|n| n.read_volatile_ecc(bdf));
 
-    let (mut guard, sm_count) = match CuContextGuard::create(&cuda, bdf) {
+    let (mut guard, sm_count) = match CuContextGuard::create(Arc::clone(&cuda), bdf) {
         Ok(v) => v,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
     let func = match guard.load_ptx(PTX_SM_LRF_FMA_STRESS, "sm_lrf_fma_stress") {
         Ok(f) => f,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
 
     let blocks = (sm_count as u32).saturating_mul(8).max(64);
@@ -647,17 +875,20 @@ where
     let total_threads = (blocks as usize) * (threads as usize);
     let mut d_out = match guard.alloc(total_threads * 4) {
         Ok(p) => p,
-        Err(reason) => return ProbeOutcome::Failed { reason },
+        Err(reason) => return ProbeOutcome::SetupError { reason },
     };
     let mut host_out = vec![0.0f32; total_threads];
     let mut baseline: Option<Vec<u32>> = None;
 
-    // 4096 iters * 32 FMAs * 2 FLOPs = 262,144 FLOPs per thread (~100 ms per slice on V100).
-    let mut iters: u32 = 4096;
-    let mut alpha: f32 = 0.999_511_7;
+    let mut iters: u32 = SM_PROBE_ITERS;
+    let mut alpha: f32 = SM_PROBE_ALPHA;
+    let ref_bits: Vec<u32> = (0..threads)
+        .map(|lane| sm_lrf_reference_lane(lane, iters, alpha).to_bits())
+        .collect();
     let start = Instant::now();
     let mut total_flops: f64 = 0.0;
     let mut slices = 0u32;
+    let mut peak_gpc_mhz: Option<u32> = None;
 
     while slices < 2 || start.elapsed() < duration {
         if is_busy() {
@@ -686,27 +917,30 @@ where
                 ptr::null_mut(),
             )
         };
-        if st != 0 {
+        if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
                 reason: format!("cuLaunchKernel(sm) failed: {st}"),
             };
         }
-        let st = unsafe { (cuda.cu_ctx_sync)() };
-        if st != 0 {
-            return ProbeOutcome::Failed {
-                reason: format!("cuCtxSynchronize(sm) failed: {st}"),
-            };
+        if let Err(outcome) =
+            guard.wait_slice_bounded("sm", &mut is_busy, &mut check_fault, &mut || {
+                if let Some(clk) = read_gpc_clock_mhz() {
+                    peak_gpc_mhz = Some(peak_gpc_mhz.map_or(clk, |p| p.max(clk)));
+                }
+            })
+        {
+            return outcome;
         }
         let st = unsafe {
             (cuda.cu_memcpy_dtoh)(host_out.as_mut_ptr().cast(), d_out, total_threads * 4)
         };
-        if st != 0 {
+        if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
                 reason: format!("cuMemcpyDtoH(sm) failed: {st}"),
             };
         }
         // Every block executes identical per-lane math (`tid.x`), so all blocks MUST produce
-        // bit-identical results AND repeat identically across slices.
+        // bit-identical finite results matching the CPU reference and repeat across slices.
         for v in &host_out {
             if !v.is_finite() {
                 return ProbeOutcome::Failed {
@@ -718,6 +952,11 @@ where
             .iter()
             .map(|f| f.to_bits())
             .collect();
+        if first_block != ref_bits {
+            return ProbeOutcome::Failed {
+                reason: "SM LRF checksum did not match reference recurrence".into(),
+            };
+        }
         for blk in 1..blocks as usize {
             let off = blk * (threads as usize);
             for lane in 0..threads as usize {
@@ -738,19 +977,8 @@ where
             baseline = Some(first_block);
         }
 
-        if let (Some(before), Some(after)) = (
-            ecc_before,
-            nvml.as_ref().and_then(|n| n.read_volatile_ecc(bdf)),
-        ) {
-            if after.corrected > before.corrected || after.uncorrected > before.uncorrected {
-                return ProbeOutcome::Failed {
-                    reason: format!(
-                        "SM/DRAM ECC delta (+{} corrected, +{} uncorrected)",
-                        after.corrected.saturating_sub(before.corrected),
-                        after.uncorrected.saturating_sub(before.uncorrected),
-                    ),
-                };
-            }
+        if let Some(fail) = check_ecc_delta(nvml.as_ref(), bdf, ecc_before, "SM/DRAM") {
+            return fail;
         }
         total_flops += (total_threads as f64) * f64::from(iters) * 64.0;
         slices += 1;
@@ -758,6 +986,15 @@ where
 
     if let Some(reason) = check_fault() {
         return ProbeOutcome::Failed { reason };
+    }
+    if is_busy() {
+        return ProbeOutcome::YieldedBusy;
+    }
+    if peak_gpc_mhz.is_none_or(|c| (c as f32 - expected_mhz).abs() > clock_tol_mhz) {
+        return ProbeOutcome::ClockNotApplied {
+            requested_mhz: expected_mhz,
+            observed_mhz: peak_gpc_mhz,
+        };
     }
     let secs = start.elapsed().as_secs_f64().max(1e-6);
     let gflops = (total_flops / 1e9 / secs) as f32;
@@ -776,5 +1013,42 @@ mod tests {
         assert!(PTX_SM_LRF_FMA_STRESS.contains("fma.rn.f32"));
         assert!(!PTX_HBM_STREAM_VERIFY.contains('\0'));
         assert!(!PTX_SM_LRF_FMA_STRESS.contains('\0'));
+    }
+
+    #[test]
+    fn sm_stress_recurrence_stays_finite_for_all_256_lanes_at_configured_iters() {
+        let mut prev = None;
+        for lane in 0..256u32 {
+            let val = sm_lrf_reference_lane(lane, SM_PROBE_ITERS, SM_PROBE_ALPHA);
+            assert!(
+                val.is_finite() && val.abs() > 1e-6 && val.abs() < 64.0,
+                "lane {lane} produced invalid checksum {val}"
+            );
+            if let Some(p) = prev {
+                assert_ne!(val.to_bits(), p, "lane {lane} collapsed to previous lane");
+            }
+            prev = Some(val.to_bits());
+        }
+    }
+
+    #[test]
+    fn ecc_snapshot_ignores_failed_reads_and_catches_real_deltas() {
+        // Failed baseline corrected read + valid follow-up `5` must NOT report a false 0->5 delta.
+        let before = EccSnapshot {
+            corrected: None,
+            uncorrected: Some(0),
+        };
+        let after = EccSnapshot {
+            corrected: Some(5),
+            uncorrected: Some(0),
+        };
+        assert_eq!(after.delta_against(&before), None);
+
+        // Real 0 -> 5 increase MUST fail.
+        let before_ok = EccSnapshot {
+            corrected: Some(0),
+            uncorrected: Some(0),
+        };
+        assert_eq!(after.delta_against(&before_ok), Some((5, 0)));
     }
 }
