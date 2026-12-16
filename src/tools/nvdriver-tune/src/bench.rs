@@ -19,9 +19,10 @@ use crate::sys;
 
 /// Default SM stress iteration count per slice (~100 ms on GV100).
 pub const SM_PROBE_ITERS: u32 = 4096;
-/// Contractive FMA coefficient (`|alpha| < 0.75`) guaranteeing every accumulator stays strictly
-/// bounded inside `(-4.0, +4.0)` at all iteration counts.
-pub const SM_PROBE_ALPHA: f32 = -0.749_511_7;
+/// Contractive FMA coefficient (`|alpha| < 0.5`) guaranteeing every accumulator stays strictly
+/// bounded inside `(-2.0, +2.0)` at all iteration counts while every forward and reverse FMA
+/// directly feeds the final checksum.
+pub const SM_PROBE_ALPHA: f32 = -0.499_511_72;
 
 const CUDA_SUCCESS: c_int = 0;
 const CUDA_ERROR_NOT_READY: c_int = 600;
@@ -145,7 +146,7 @@ pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
     ld.param.u64 %rd1, [p_out];
     ld.param.u32 %r1,  [p_iters];
     ld.param.f32 %f18, [p_alpha];
-    neg.f32 %f17, %f18;
+    mov.f32 %f17, 0f3E800000; // 0.25f32
 
     mov.u32 %r2, %ctaid.x;
     mov.u32 %r3, %ntid.x;
@@ -155,7 +156,6 @@ pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
     add.u32 %r2, %r4, 1;
     cvt.rn.f32.u32 %f19, %r2;
     mul.rn.f32 %f19, %f19, 0f3B800000; // (tid + 1) / 256 in (0, 1]
-    neg.f32 %f16, %f19;
 
     mov.f32 %f0,  %f19;
     add.rn.f32 %f1,  %f0,  0f3D000000;
@@ -179,40 +179,41 @@ LOOP:
     setp.ge.u32 %p1, %r2, %r1;
     @%p1 bra STORE;
 
-    // Contractive bidirectional chain: |f| <= 4.0 and |f18| < 0.75, |f19| <= 1.0 => |next| < 4.0.
-    fma.rn.f32 %f0,  %f1,  %f18, %f19;
-    fma.rn.f32 %f1,  %f2,  %f18, %f19;
-    fma.rn.f32 %f2,  %f3,  %f18, %f19;
-    fma.rn.f32 %f3,  %f4,  %f18, %f19;
-    fma.rn.f32 %f4,  %f5,  %f18, %f19;
-    fma.rn.f32 %f5,  %f6,  %f18, %f19;
-    fma.rn.f32 %f6,  %f7,  %f18, %f19;
-    fma.rn.f32 %f7,  %f8,  %f18, %f19;
-    fma.rn.f32 %f8,  %f9,  %f18, %f19;
-    fma.rn.f32 %f9,  %f10, %f18, %f19;
-    fma.rn.f32 %f10, %f11, %f18, %f19;
-    fma.rn.f32 %f11, %f12, %f18, %f19;
-    fma.rn.f32 %f12, %f13, %f18, %f19;
-    fma.rn.f32 %f13, %f14, %f18, %f19;
-    fma.rn.f32 %f14, %f15, %f18, %f19;
-    fma.rn.f32 %f15, %f0,  %f18, %f19;
+    // Contractive two-pass FMA recurrence where every forward and coupling result feeds directly
+    // into the cyclic chain and final checksum while staying strictly bounded (`|f| < 3.5`).
+    fma.rn.f32 %f0,  %f0,  %f17, %f19;
+    fma.rn.f32 %f1,  %f1,  %f17, %f19;
+    fma.rn.f32 %f2,  %f2,  %f17, %f19;
+    fma.rn.f32 %f3,  %f3,  %f17, %f19;
+    fma.rn.f32 %f4,  %f4,  %f17, %f19;
+    fma.rn.f32 %f5,  %f5,  %f17, %f19;
+    fma.rn.f32 %f6,  %f6,  %f17, %f19;
+    fma.rn.f32 %f7,  %f7,  %f17, %f19;
+    fma.rn.f32 %f8,  %f8,  %f17, %f19;
+    fma.rn.f32 %f9,  %f9,  %f17, %f19;
+    fma.rn.f32 %f10, %f10, %f17, %f19;
+    fma.rn.f32 %f11, %f11, %f17, %f19;
+    fma.rn.f32 %f12, %f12, %f17, %f19;
+    fma.rn.f32 %f13, %f13, %f17, %f19;
+    fma.rn.f32 %f14, %f14, %f17, %f19;
+    fma.rn.f32 %f15, %f15, %f17, %f19;
 
-    fma.rn.f32 %f0,  %f15, %f17, %f16;
-    fma.rn.f32 %f1,  %f0,  %f17, %f16;
-    fma.rn.f32 %f2,  %f1,  %f17, %f16;
-    fma.rn.f32 %f3,  %f2,  %f17, %f16;
-    fma.rn.f32 %f4,  %f3,  %f17, %f16;
-    fma.rn.f32 %f5,  %f4,  %f17, %f16;
-    fma.rn.f32 %f6,  %f5,  %f17, %f16;
-    fma.rn.f32 %f7,  %f6,  %f17, %f16;
-    fma.rn.f32 %f8,  %f7,  %f17, %f16;
-    fma.rn.f32 %f9,  %f8,  %f17, %f16;
-    fma.rn.f32 %f10, %f9,  %f17, %f16;
-    fma.rn.f32 %f11, %f10, %f17, %f16;
-    fma.rn.f32 %f12, %f11, %f17, %f16;
-    fma.rn.f32 %f13, %f12, %f17, %f16;
-    fma.rn.f32 %f14, %f13, %f17, %f16;
-    fma.rn.f32 %f15, %f14, %f17, %f16;
+    fma.rn.f32 %f0,  %f0,  %f18, %f1;
+    fma.rn.f32 %f1,  %f1,  %f18, %f2;
+    fma.rn.f32 %f2,  %f2,  %f18, %f3;
+    fma.rn.f32 %f3,  %f3,  %f18, %f4;
+    fma.rn.f32 %f4,  %f4,  %f18, %f5;
+    fma.rn.f32 %f5,  %f5,  %f18, %f6;
+    fma.rn.f32 %f6,  %f6,  %f18, %f7;
+    fma.rn.f32 %f7,  %f7,  %f18, %f8;
+    fma.rn.f32 %f8,  %f8,  %f18, %f9;
+    fma.rn.f32 %f9,  %f9,  %f18, %f10;
+    fma.rn.f32 %f10, %f10, %f18, %f11;
+    fma.rn.f32 %f11, %f11, %f18, %f12;
+    fma.rn.f32 %f12, %f12, %f18, %f13;
+    fma.rn.f32 %f13, %f13, %f18, %f14;
+    fma.rn.f32 %f14, %f14, %f18, %f15;
+    fma.rn.f32 %f15, %f15, %f18, %f0;
 
     add.u32 %r2, %r2, 1;
     bra LOOP;
@@ -244,9 +245,8 @@ STORE:
 /// Exact IEEE-754 single-rounding FMA reference model for `sm_lrf_fma_stress` lane `tid`.
 pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> f32 {
     let f18 = alpha;
-    let f17 = -alpha;
+    let f17 = 0.25f32;
     let f19 = ((tid + 1) as f32) * (1.0f32 / 256.0f32);
-    let f16 = -f19;
     let step = f32::from_bits(0x3D00_0000); // 1/32 = 0.03125
     let mut f = [0.0f32; 16];
     f[0] = f19;
@@ -254,15 +254,13 @@ pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> f32 {
         f[i] = f[i - 1] + step;
     }
     for _ in 0..iters {
+        for slot in &mut f {
+            *slot = slot.mul_add(f17, f19);
+        }
         for i in 0..15 {
-            f[i] = f[i + 1].mul_add(f18, f19);
+            f[i] = f[i].mul_add(f18, f[i + 1]);
         }
-        f[15] = f[0].mul_add(f18, f19);
-
-        f[0] = f[15].mul_add(f17, f16);
-        for i in 1..16 {
-            f[i] = f[i - 1].mul_add(f17, f16);
-        }
+        f[15] = f[15].mul_add(f18, f[0]);
     }
     let a = (f[0] + f[1]) + (f[2] + f[3]);
     let b = (f[4] + f[5]) + (f[6] + f[7]);
@@ -517,11 +515,27 @@ struct CuContextGuard {
     module: CuHandle,
     event: CuHandle,
     bufs: Vec<u64>,
-    timed_out: bool,
+    /// True whenever GPU work may still be in flight (set before launch, cleared only after
+    /// `cuEventQuery` reports completion) so ANY early exit uses bounded teardown.
+    work_in_flight: bool,
+    /// Pre-spawned teardown worker acquired BEFORE GPU allocation so bounded teardown can never
+    /// fail to spawn or fall back to a blocking CUDA call on the watcher thread.
+    teardown_tx: Option<mpsc::Sender<(TeardownHandles, mpsc::Sender<()>)>>,
 }
 
 impl CuContextGuard {
     fn create(api: Arc<CudaApi>, bdf: &str) -> Result<(Self, i32), String> {
+        let (teardown_tx, teardown_rx) = mpsc::channel::<(TeardownHandles, mpsc::Sender<()>)>();
+        thread::Builder::new()
+            .name("nvdriver-tune-cu-teardown".into())
+            .spawn(move || {
+                if let Ok((handles, done_tx)) = teardown_rx.recv() {
+                    handles.destroy();
+                    let _ = done_tx.send(());
+                }
+            })
+            .map_err(|e| format!("failed to spawn CUDA teardown worker: {e}"))?;
+
         let st = unsafe { (api.cu_init)(0) };
         if st != CUDA_SUCCESS {
             return Err(format!("cuInit failed: {st}"));
@@ -547,7 +561,8 @@ impl CuContextGuard {
             module: ptr::null_mut(),
             event: ptr::null_mut(),
             bufs: Vec::new(),
-            timed_out: false,
+            work_in_flight: false,
+            teardown_tx: Some(teardown_tx),
         };
         let mut ev: CuHandle = ptr::null_mut();
         let st = unsafe { (guard.api.cu_event_create)(&mut ev, CU_EVENT_DISABLE_TIMING) };
@@ -610,6 +625,7 @@ impl CuContextGuard {
             let st = unsafe { (self.api.cu_event_query)(self.event) };
             match st {
                 CUDA_SUCCESS => {
+                    self.work_in_flight = false;
                     sample_clock();
                     return Ok(());
                 }
@@ -622,7 +638,6 @@ impl CuContextGuard {
                         return Err(ProbeOutcome::YieldedBusy);
                     }
                     if Instant::now() >= deadline {
-                        self.timed_out = true;
                         return Err(ProbeOutcome::TimedOut {
                             reason: format!(
                                 "{label} slice exceeded {} s synchronization deadline",
@@ -651,21 +666,19 @@ impl Drop for CuContextGuard {
             event: std::mem::replace(&mut self.event, ptr::null_mut()),
             bufs: std::mem::take(&mut self.bufs),
         };
-        if self.timed_out {
-            // Bound teardown wait so a wedged driver call cannot block the watcher/profile lock.
-            let (tx, rx) = mpsc::channel();
-            if thread::Builder::new()
-                .name("nvdriver-tune-cu-teardown".into())
-                .spawn(move || {
-                    handles.destroy();
-                    let _ = tx.send(());
-                })
-                .is_ok()
-            {
-                let _ = rx.recv_timeout(TEARDOWN_TIMEOUT);
+        if self.work_in_flight {
+            // Hand ownership to the pre-spawned teardown worker so a wedged driver call can never
+            // block the watcher thread or hold `StateLock` indefinitely.
+            if let Some(tx) = self.teardown_tx.take() {
+                let (done_tx, done_rx) = mpsc::channel();
+                if tx.send((handles, done_tx)).is_ok() {
+                    let _ = done_rx.recv_timeout(TEARDOWN_TIMEOUT);
+                }
             }
             return;
         }
+        // Normal synchronous cleanup when all GPU work has cleanly completed (worker exits on tx drop).
+        drop(self.teardown_tx.take());
         handles.destroy();
     }
 }
@@ -733,8 +746,8 @@ where
     let mut total_bytes: u64 = 0;
     let mut seed: u32 = 0x5631_3030;
     let mut passes = 0u32;
-    let mut clock_matched = false;
-    let mut last_clock_mhz: Option<u32> = None;
+    let mut slice_clock_matched = false;
+    let mut last_slice_clock_mhz: Option<u32> = None;
 
     while passes < 2 || start.elapsed() < duration {
         if is_busy() {
@@ -760,6 +773,7 @@ where
                 (&raw mut m).cast(),
                 (&raw mut d_err).cast(),
             ];
+            guard.work_in_flight = true;
             let st = unsafe {
                 (cuda.cu_launch_kernel)(
                     func,
@@ -784,9 +798,9 @@ where
         if let Err(outcome) =
             guard.wait_slice_bounded("hbm", &mut is_busy, &mut check_fault, &mut || {
                 if let Some(clk) = read_mem_clock_mhz() {
-                    last_clock_mhz = Some(clk);
+                    last_slice_clock_mhz = Some(clk);
                     if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
-                        clock_matched = true;
+                        slice_clock_matched = true;
                     }
                 }
             })
@@ -820,18 +834,16 @@ where
     if is_busy() {
         return ProbeOutcome::YieldedBusy;
     }
-    if let Some(clk) = read_mem_clock_mhz() {
-        last_clock_mhz = Some(clk);
-        if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
-            clock_matched = true;
-        }
-    }
-    if !clock_matched
-        || last_clock_mhz.is_none_or(|c| (c as f32 - expected_mhz).abs() > clock_tol_mhz)
-    {
+    // Require BOTH a matching sample observed during a verified slice AND a fresh matching
+    // post-verification read (never let a post-work read satisfy the slice check or reuse a
+    // stale reading if the final read fails).
+    let final_clock_mhz = read_mem_clock_mhz();
+    let final_matches =
+        final_clock_mhz.is_some_and(|c| (c as f32 - expected_mhz).abs() <= clock_tol_mhz);
+    if !slice_clock_matched || !final_matches {
         return ProbeOutcome::ClockNotApplied {
             requested_mhz: expected_mhz,
-            observed_mhz: last_clock_mhz,
+            observed_mhz: final_clock_mhz.or(last_slice_clock_mhz),
         };
     }
     let secs = start.elapsed().as_secs_f64().max(1e-6);
@@ -886,6 +898,9 @@ where
         .map(|lane| sm_lrf_reference_lane(lane, iters, alpha).to_bits())
         .collect();
     let start = Instant::now();
+    // Wait past one 1 Hz hwmon refresh window before accepting `gpc_clock_mhz` samples so a
+    // stale reading published before the candidate write and probe launch can never certify a rung.
+    let gpc_fresh_after = (duration / 2).min(Duration::from_millis(1100));
     let mut total_flops: f64 = 0.0;
     let mut slices = 0u32;
     let mut peak_gpc_mhz: Option<u32> = None;
@@ -902,6 +917,7 @@ where
             (&raw mut iters).cast(),
             (&raw mut alpha).cast(),
         ];
+        guard.work_in_flight = true;
         let st = unsafe {
             (cuda.cu_launch_kernel)(
                 func,
@@ -924,8 +940,10 @@ where
         }
         if let Err(outcome) =
             guard.wait_slice_bounded("sm", &mut is_busy, &mut check_fault, &mut || {
-                if let Some(clk) = read_gpc_clock_mhz() {
-                    peak_gpc_mhz = Some(peak_gpc_mhz.map_or(clk, |p| p.max(clk)));
+                if slices >= 1 && start.elapsed() >= gpc_fresh_after {
+                    if let Some(clk) = read_gpc_clock_mhz() {
+                        peak_gpc_mhz = Some(peak_gpc_mhz.map_or(clk, |p| p.max(clk)));
+                    }
                 }
             })
         {

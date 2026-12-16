@@ -1,6 +1,7 @@
 //! CLI entry point for `nvdriver-tune`.
 
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -10,6 +11,8 @@ use nvdriver_tune::calibrate::{
 };
 use nvdriver_tune::gpu::{normalize_bdf, GpuFamily};
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
+
+const DEFAULT_POLICY_PATH: &str = "/etc/default/nvdriver-tune";
 
 fn print_usage() {
     eprintln!(
@@ -35,11 +38,30 @@ fn print_usage() {
     );
 }
 
-fn auto_tune_disabled() -> bool {
+fn is_disabled_value(val: &str) -> bool {
     matches!(
-        env::var("NVDRIVER_AUTO_TUNE").ok().as_deref(),
-        Some("0" | "false" | "FALSE" | "no" | "NO")
+        val.trim().trim_matches(['"', '\'']),
+        "0" | "false" | "FALSE" | "no" | "NO"
     )
+}
+
+fn auto_tune_disabled() -> bool {
+    if let Ok(val) = env::var("NVDRIVER_AUTO_TUNE") {
+        return is_disabled_value(&val);
+    }
+    if let Ok(text) = fs::read_to_string(DEFAULT_POLICY_PATH) {
+        let mut disabled = false;
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "NVDRIVER_AUTO_TUNE" {
+                    disabled = is_disabled_value(v);
+                }
+            }
+        }
+        return disabled;
+    }
+    false
 }
 
 fn cmd_status(state_path: &Path) -> ExitCode {
@@ -118,7 +140,17 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
         store.profiles.retain(|id, p| {
             let matches = id == target || norm_bdf.as_deref().is_some_and(|b| p.last_bdf == b);
             if matches {
-                removed_bdfs.push((p.family, p.last_bdf.clone()));
+                // Only retire a historical BDF if no OTHER discovered GPU currently occupies it
+                // so resetting a removed/moved card by hardware ID never clears a successor's override.
+                for bdf in [p.last_bdf.as_str()]
+                    .into_iter()
+                    .chain(p.pending_retire_bdf.as_deref())
+                {
+                    let occupied_by_other = discovered.iter().any(|g| g.bdf == bdf && g.id != *id);
+                    if !bdf.is_empty() && !occupied_by_other {
+                        removed_bdfs.push((p.family, bdf.to_string()));
+                    }
+                }
             }
             !matches
         });
@@ -131,6 +163,9 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
     } else {
         for p in store.profiles.values() {
             removed_bdfs.push((p.family, p.last_bdf.clone()));
+            if let Some(ref old_bdf) = p.pending_retire_bdf {
+                removed_bdfs.push((p.family, old_bdf.clone()));
+            }
         }
         for g in &discovered {
             removed_bdfs.push((g.family, g.bdf.clone()));

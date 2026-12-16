@@ -84,11 +84,12 @@ impl BdfClockMap {
         self.entries.is_empty()
     }
 
-    /// Parses a kernel `*_ndiv_map` string like `"0000:81:00.0=82,82:00.0=65"` in order,
+    /// Parses a kernel `*_ndiv_map` string like `"0000:81:00.0=82, 82:00.0 = 65"` in order,
+    /// splitting on commas only (matching `hbm_clock::parse_bdf_clock_override_bytes`) and
     /// preserving explicit-domain vs domainless wildcard selectors.
     pub fn parse(raw: &str) -> Self {
         let mut entries = Vec::new();
-        for token in raw.trim().split([',', ' ', '\t', '\n']) {
+        for token in raw.trim().split(',') {
             let tok = token.trim();
             if tok.is_empty() {
                 continue;
@@ -96,7 +97,7 @@ impl BdfClockMap {
             let Some((k, v)) = tok.split_once('=') else {
                 continue;
             };
-            let Some(sel) = BdfSelector::parse(k) else {
+            let Some(sel) = BdfSelector::parse(k.trim()) else {
                 continue;
             };
             if let Ok(val) = v.trim().parse::<u16>() {
@@ -380,6 +381,10 @@ pub fn read_param(params_dir: &Path, name: &str) -> io::Result<String> {
 
 /// Writes a sysfs parameter string under `params_dir`, classifying whether a failure
 /// occurred before the driver accepted the write (`confirmed_not_applied`).
+///
+/// When `value` is empty (clearing the last map entry), sends `"\n"` so the kernel's sysfs
+/// `store` handler is invoked (a 0-byte `write_all` is a no-op that leaves the old value intact);
+/// non-empty payloads are written verbatim so 255-byte maps fit within `module_param_string`.
 pub fn write_param_classified(
     params_dir: &Path,
     name: &str,
@@ -387,9 +392,15 @@ pub fn write_param_classified(
 ) -> Result<(), SysfsWriteError> {
     let mut file = OpenOptions::new()
         .write(true)
+        .truncate(true)
         .open(params_dir.join(name))
         .map_err(SysfsWriteError::rejected)?;
-    file.write_all(value.as_bytes()).map_err(|e| {
+    let payload: &[u8] = if value.is_empty() {
+        b"\n"
+    } else {
+        value.as_bytes()
+    };
+    file.write_all(payload).map_err(|e| {
         if matches!(
             e.kind(),
             io::ErrorKind::InvalidInput
@@ -488,8 +499,8 @@ mod tests {
     #[test]
     fn bdf_map_preserves_domain_selectors_and_last_match_precedence() {
         // Domainless `81:00.0=74` matches both domain 0 and domain 1; explicit `0000:81:00.0=82`
-        // overrides only domain 0 while leaving domain 1 at 74.
-        let mut map = BdfClockMap::parse("81:00.0=74,0000:B3:00.0=65");
+        // overrides only domain 0 while leaving domain 1 at 74. Spaces around `=` are preserved.
+        let mut map = BdfClockMap::parse("81:00.0 = 74, 0000:B3:00.0 = 65");
         assert_eq!(map.effective_value("0000:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0001:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0000:b3:00.0"), Some(65));
@@ -503,6 +514,25 @@ mod tests {
             map.format_checked().unwrap(),
             "81:00.0=74,0000:b3:00.0=65,0000:81:00.0=82"
         );
+    }
+
+    #[test]
+    fn clearing_empty_map_writes_newline_payload() {
+        let base = std::env::temp_dir().join(format!(
+            "nvdriver_tune_sysfs_clear_test_{}",
+            crate::sys::current_pid()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let param_file = base.join("v100_hbm_ndiv_map");
+        fs::write(&param_file, "0000:81:00.0=82").unwrap();
+
+        write_param_classified(&base, "v100_hbm_ndiv_map", "").unwrap();
+        let raw = fs::read_to_string(&param_file).unwrap();
+        assert!(raw.starts_with('\n'));
+        assert!(BdfClockMap::parse(raw.trim()).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

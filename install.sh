@@ -49,11 +49,21 @@ BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
-if [ -z "${AUTO_TUNE:-}" ]; then
-  case "${NVDRIVER_AUTO_TUNE:-}" in
+AUTO_TUNE_EXPLICIT=0
+if [ -n "${AUTO_TUNE:-}" ]; then
+  AUTO_TUNE_EXPLICIT=1
+elif [ -n "${NVDRIVER_AUTO_TUNE:-}" ]; then
+  AUTO_TUNE_EXPLICIT=1
+  case "${NVDRIVER_AUTO_TUNE}" in
     0|false|FALSE|no|NO) AUTO_TUNE=0 ;;
     *) AUTO_TUNE=1 ;;
   esac
+elif [ -f /etc/default/nvdriver-tune ] &&
+     grep -Eq '^[[:space:]]*NVDRIVER_AUTO_TUNE=(0|false|FALSE|no|NO)[[:space:]]*$' /etc/default/nvdriver-tune; then
+  # Preserve an existing operator opt-out across plain reinstalls unless overridden explicitly.
+  AUTO_TUNE=0
+else
+  AUTO_TUNE=1
 fi
 # Autoloading at boot and the stock blacklist come as one package, and it is opt-in.
 # AUTOLOAD=0 (default) writes module options only: the stock driver keeps loading at
@@ -629,21 +639,26 @@ EOF
   sudo systemctl daemon-reload 2>/dev/null || true
 fi
 if command -v systemctl >/dev/null 2>&1 && { [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; }; then
-  sudo mkdir -p /etc/default
-  if [ "$AUTO_TUNE" = "1" ]; then
-    printf 'NVDRIVER_AUTO_TUNE=1\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
-  else
-    printf 'NVDRIVER_AUTO_TUNE=0\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
+  if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ ! -f /etc/default/nvdriver-tune ]; then
+    sudo mkdir -p /etc/default
+    if [ "$AUTO_TUNE" = "1" ]; then
+      printf 'NVDRIVER_AUTO_TUNE=1\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
+    else
+      printf 'NVDRIVER_AUTO_TUNE=0\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
+    fi
   fi
   if [ -e /etc/systemd/system/nvdriver-tune.service ]; then
     if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
       sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
     else
-      sudo systemctl disable nvdriver-tune.service 2>/dev/null || true
-      if [ "$AUTO_TUNE" != "1" ]; then
-        echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+      if sudo systemctl disable nvdriver-tune.service 2>/dev/null; then
+        if [ "$AUTO_TUNE" != "1" ]; then
+          echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
+        else
+          echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+        fi
       else
-        echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
+        echo "WARN: failed to disable nvdriver-tune.service; check 'systemctl is-enabled nvdriver-tune.service'." >&2
       fi
     fi
   fi

@@ -11,7 +11,7 @@ use crate::gpu::{DiscoveredGpu, GpuFamily};
 use crate::sys;
 
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileStatus {
@@ -102,8 +102,13 @@ pub struct GpuProfile {
     /// Pending GPC map restoration after an interrupted probe or failed restore write
     /// (`Some(0)` = remove per-BDF entry, `Some(n)` = write `n`).
     pub pending_restore_gpc: Option<u16>,
-    /// True when a demotion was persisted durably before sysfs application succeeded.
-    pub pending_sysfs_sync: bool,
+    /// True when an HBM demotion was persisted durably before sysfs application succeeded.
+    pub pending_sync_hbm: bool,
+    /// True when a GPC demotion was persisted durably before sysfs application succeeded.
+    pub pending_sync_gpc: bool,
+    /// Old PCI BDF whose kernel map entries must be retired after this card moved slots;
+    /// cleared only after both HBM and GPC map retirements succeed.
+    pub pending_retire_bdf: Option<String>,
     /// Total runtime demotions (crash breadcrumbs or live Xid/ECC ratchets).
     pub demotions: u32,
     pub updated_epoch: u64,
@@ -128,7 +133,9 @@ impl GpuProfile {
             testing_ndiv: 0,
             pending_restore_hbm: None,
             pending_restore_gpc: None,
-            pending_sysfs_sync: false,
+            pending_sync_hbm: false,
+            pending_sync_gpc: false,
+            pending_retire_bdf: None,
             demotions: 0,
             updated_epoch: now_epoch(),
         }
@@ -197,7 +204,7 @@ impl GpuProfile {
                     match self.family.next_lower_hbm(bad) {
                         Some(next) if self.is_hbm_allowed(next) => {
                             self.hbm_ndiv = next;
-                            self.pending_sysfs_sync = true;
+                            self.pending_sync_hbm = true;
                         }
                         _ => {
                             self.hbm_ndiv = 0;
@@ -213,7 +220,7 @@ impl GpuProfile {
                     match self.family.next_lower_gpc(bad, pmu_volt_enabled) {
                         Some(next) if self.is_gpc_allowed(next) => {
                             self.gpc_ndiv = next;
-                            self.pending_sysfs_sync = true;
+                            self.pending_sync_gpc = true;
                         }
                         _ => {
                             self.gpc_ndiv = 0;
@@ -238,13 +245,17 @@ impl GpuProfile {
     }
 
     /// Steps HBM down one rung in response to a live ECC/Xid/backoff fault.
-    /// Returns `Some(new_ndiv)` if the stored ceiling changed.
+    /// Returns `Some(new_ndiv)` if the stored ceiling changed (`Some(0)` means no allowed rung
+    /// remains and any per-BDF override should be removed).
     pub fn demote_hbm(
         &mut self,
         observed_bad: Option<u16>,
         explicit_target: Option<u16>,
     ) -> Option<u16> {
         let floor = self.family.stock_hbm_ndiv();
+        if floor == 0 {
+            return None;
+        }
         let current = if self.hbm_ndiv != 0 {
             self.hbm_ndiv
         } else {
@@ -257,23 +268,50 @@ impl GpuProfile {
         } else if current > floor {
             self.record_bad_hbm(current);
         }
-        let next = if let Some(target) = explicit_target {
+        let candidate = if let Some(target) = explicit_target {
             target.max(floor).min(current)
         } else {
             self.family.next_lower_hbm(current).unwrap_or(floor)
         };
-        if next >= current && self.hbm_ndiv != 0 {
-            return None;
+        // Never select or re-apply a rung that is already blacklisted (including a blacklisted floor).
+        let allowed_next = if self.is_hbm_allowed(candidate) {
+            Some(candidate)
+        } else {
+            self.family
+                .hbm_ladder()
+                .iter()
+                .copied()
+                .find(|&n| n <= candidate && self.is_hbm_allowed(n))
+        };
+        match allowed_next {
+            Some(next) => {
+                if next >= current && self.hbm_ndiv != 0 {
+                    return None;
+                }
+                self.hbm_ndiv = next;
+                self.status = ProfileStatus::Demoted;
+                self.demotions = self.demotions.saturating_add(1);
+                self.updated_epoch = now_epoch();
+                Some(next)
+            }
+            None => {
+                // No allowed rung remains (even the floor is blacklisted): keep/clear to 0.
+                if self.hbm_ndiv == 0 {
+                    return None;
+                }
+                self.hbm_ndiv = 0;
+                self.pending_restore_hbm = Some(0);
+                self.status = ProfileStatus::Failed;
+                self.demotions = self.demotions.saturating_add(1);
+                self.updated_epoch = now_epoch();
+                Some(0)
+            }
         }
-        self.hbm_ndiv = next;
-        self.status = ProfileStatus::Demoted;
-        self.demotions = self.demotions.saturating_add(1);
-        self.updated_epoch = now_epoch();
-        Some(next)
     }
 
     /// Steps P0 GPC down one rung in response to a live SM ECC / Xid 13 / Xid 48 fault.
-    /// Returns `Some(new_ndiv)` if the stored ceiling changed.
+    /// Returns `Some(new_ndiv)` if the stored ceiling changed (`Some(0)` means no allowed rung
+    /// remains and any per-BDF override should be removed).
     pub fn demote_gpc(&mut self, pmu_volt_enabled: bool) -> Option<u16> {
         let floor = self.family.safe_gpc_ndiv();
         if floor == 0 {
@@ -282,24 +320,48 @@ impl GpuProfile {
         let current = if self.gpc_ndiv != 0 {
             self.gpc_ndiv
         } else {
-            // If unprofiled/defaulted and faulted, cap at safe floor.
+            // If unprofiled/defaulted and faulted, try capping at safe floor (if allowed).
             floor
         };
         if current > floor {
             self.record_bad_gpc(current);
         }
-        let next = self
+        let candidate = self
             .family
             .next_lower_gpc(current, pmu_volt_enabled)
             .unwrap_or(floor);
-        if next >= current && self.gpc_ndiv == floor {
-            return None;
+        let allowed_next = if self.is_gpc_allowed(candidate) {
+            Some(candidate)
+        } else {
+            self.family
+                .gpc_ladder(pmu_volt_enabled)
+                .iter()
+                .copied()
+                .find(|&n| n <= candidate && self.is_gpc_allowed(n))
+        };
+        match allowed_next {
+            Some(next) => {
+                if next >= current && self.gpc_ndiv == next {
+                    return None;
+                }
+                self.gpc_ndiv = next;
+                self.status = ProfileStatus::Demoted;
+                self.demotions = self.demotions.saturating_add(1);
+                self.updated_epoch = now_epoch();
+                Some(next)
+            }
+            None => {
+                if self.gpc_ndiv == 0 {
+                    return None;
+                }
+                self.gpc_ndiv = 0;
+                self.pending_restore_gpc = Some(0);
+                self.status = ProfileStatus::Failed;
+                self.demotions = self.demotions.saturating_add(1);
+                self.updated_epoch = now_epoch();
+                Some(0)
+            }
         }
-        self.gpc_ndiv = next;
-        self.status = ProfileStatus::Demoted;
-        self.demotions = self.demotions.saturating_add(1);
-        self.updated_epoch = now_epoch();
-        Some(next)
     }
 }
 
@@ -324,6 +386,14 @@ fn parse_opt_u16(val: &str, line_no: usize, key: &str) -> io::Result<Option<u16>
         val.parse::<u16>()
             .map(Some)
             .map_err(|_| parse_err(line_no, format!("invalid {key}: {val:?}")))
+    }
+}
+
+fn parse_bool_field(val: &str, line_no: usize, key: &str) -> io::Result<bool> {
+    match val {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(parse_err(line_no, format!("invalid {key}: {val:?}"))),
     }
 }
 
@@ -389,7 +459,9 @@ impl ProfileStore {
                         testing_ndiv: 0,
                         pending_restore_hbm: None,
                         pending_restore_gpc: None,
-                        pending_sysfs_sync: false,
+                        pending_sync_hbm: false,
+                        pending_sync_gpc: false,
+                        pending_retire_bdf: None,
                         demotions: 0,
                         updated_epoch: 0,
                     });
@@ -406,10 +478,12 @@ impl ProfileStore {
                     let ver = val.parse::<u32>().map_err(|_| {
                         parse_err(line_no, format!("invalid schema_version: {val:?}"))
                     })?;
-                    if ver != SCHEMA_VERSION {
+                    if ver != 1 && ver != SCHEMA_VERSION {
                         return Err(parse_err(
                             line_no,
-                            format!("unsupported schema_version {ver} (expected {SCHEMA_VERSION})"),
+                            format!(
+                                "unsupported schema_version {ver} (supported: 1..={SCHEMA_VERSION})"
+                            ),
                         ));
                     }
                     store.schema_version = ver;
@@ -508,15 +582,21 @@ impl ProfileStore {
                     prof.pending_restore_gpc = parse_opt_u16(val, line_no, "pending_restore_gpc")?;
                 }
                 "pending_sysfs_sync" => {
-                    prof.pending_sysfs_sync = match val {
-                        "true" | "1" => true,
-                        "false" | "0" => false,
-                        _ => {
-                            return Err(parse_err(
-                                line_no,
-                                format!("invalid pending_sysfs_sync: {val:?}"),
-                            ));
-                        }
+                    let flag = parse_bool_field(val, line_no, "pending_sysfs_sync")?;
+                    prof.pending_sync_hbm = flag;
+                    prof.pending_sync_gpc = flag;
+                }
+                "pending_sync_hbm" => {
+                    prof.pending_sync_hbm = parse_bool_field(val, line_no, "pending_sync_hbm")?;
+                }
+                "pending_sync_gpc" => {
+                    prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
+                }
+                "pending_retire_bdf" => {
+                    prof.pending_retire_bdf = if val.is_empty() || val == "none" {
+                        None
+                    } else {
+                        Some(val.to_string())
                     };
                 }
                 "demotions" => {
@@ -536,6 +616,32 @@ impl ProfileStore {
         }
         if saw_content && !saw_schema {
             return Err(parse_err(1, "missing required schema_version header"));
+        }
+        // Cross-field breadcrumb validation: `Probing` must have a complete (domain, ndiv) pair,
+        // and half-populated breadcrumbs are rejected rather than silently ignored.
+        for prof in store.profiles.values() {
+            let has_domain = prof.testing_domain != ClockDomain::None;
+            let has_ndiv = prof.testing_ndiv != 0;
+            if has_domain != has_ndiv {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "profiles.conf [{}]: incomplete crash breadcrumb (testing_domain={}, testing_ndiv={})",
+                        prof.id,
+                        prof.testing_domain.as_str(),
+                        prof.testing_ndiv
+                    ),
+                ));
+            }
+            if prof.status == ProfileStatus::Probing && !has_domain {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "profiles.conf [{}]: status=probing requires non-empty testing_domain and testing_ndiv",
+                        prof.id
+                    ),
+                ));
+            }
         }
         Ok(store)
     }
@@ -568,8 +674,14 @@ impl ProfileStore {
             if let Some(v) = p.pending_restore_gpc {
                 out.push_str(&format!("pending_restore_gpc = {v}\n"));
             }
-            if p.pending_sysfs_sync {
-                out.push_str("pending_sysfs_sync = true\n");
+            if p.pending_sync_hbm {
+                out.push_str("pending_sync_hbm = true\n");
+            }
+            if p.pending_sync_gpc {
+                out.push_str("pending_sync_gpc = true\n");
+            }
+            if let Some(ref old_bdf) = p.pending_retire_bdf {
+                out.push_str(&format!("pending_retire_bdf = {old_bdf}\n"));
             }
             out.push_str(&format!("demotions = {}\n", p.demotions));
             out.push_str(&format!("updated_epoch = {}\n", p.updated_epoch));
@@ -703,7 +815,8 @@ mod tests {
         prof.hbm_bw_gbps = 912.5;
         prof.sm_gflops = 14123.4;
         prof.pending_restore_hbm = Some(74);
-        prof.pending_sysfs_sync = true;
+        prof.pending_sync_hbm = true;
+        prof.pending_retire_bdf = Some("0000:80:00.0".into());
         prof.demotions = 2;
         store.profiles.insert(prof.id.clone(), prof.clone());
 
@@ -716,13 +829,15 @@ mod tests {
         assert_eq!(p2.gpc_ndiv, 184);
         assert_eq!(p2.gpc_min_bad_ndiv, 190);
         assert_eq!(p2.pending_restore_hbm, Some(74));
-        assert!(p2.pending_sysfs_sync);
+        assert!(p2.pending_sync_hbm);
+        assert!(!p2.pending_sync_gpc);
+        assert_eq!(p2.pending_retire_bdf.as_deref(), Some("0000:80:00.0"));
         assert_eq!(p2.status, ProfileStatus::Calibrated);
         assert_eq!(p2.demotions, 2);
     }
 
     #[test]
-    fn parse_rejects_malformed_recovery_fields_and_bad_schema() {
+    fn parse_rejects_malformed_recovery_fields_and_incomplete_breadcrumbs() {
         let bad_testing = "schema_version = 1\n[dsn:1]\ntesting_ndiv = 82x\n";
         assert_eq!(
             ProfileStore::parse(bad_testing).unwrap_err().kind(),
@@ -741,6 +856,17 @@ mod tests {
         let bad_schema = "schema_version = 99\n";
         assert_eq!(
             ProfileStore::parse(bad_schema).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Probing without a complete breadcrumb must be rejected.
+        let incomplete_probing = "schema_version = 2\n[dsn:1]\nstatus = probing\ntesting_domain = none\ntesting_ndiv = 0\n";
+        assert_eq!(
+            ProfileStore::parse(incomplete_probing).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let half_breadcrumb = "schema_version = 2\n[dsn:1]\nstatus = probing\ntesting_domain = hbm\ntesting_ndiv = 0\n";
+        assert_eq!(
+            ProfileStore::parse(half_breadcrumb).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
@@ -802,5 +928,15 @@ mod tests {
         assert_eq!(prof.demote_gpc(true), Some(180));
         assert_eq!(prof.demote_gpc(true), Some(172));
         assert_eq!(prof.demote_gpc(true), None);
+
+        // If floor (172 / 65) is already blacklisted, live demotion must NOT re-apply it.
+        let mut prof_bl = GpuProfile::new_for_gpu(&sample_gpu());
+        prof_bl.gpc_min_bad_ndiv = 172;
+        assert_eq!(prof_bl.demote_gpc(true), None);
+        assert_eq!(prof_bl.gpc_ndiv, 0);
+
+        prof_bl.hbm_min_bad_ndiv = 65;
+        assert_eq!(prof_bl.demote_hbm(None, None), None);
+        assert_eq!(prof_bl.hbm_ndiv, 0);
     }
 }
