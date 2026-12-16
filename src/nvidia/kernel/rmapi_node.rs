@@ -2655,12 +2655,15 @@ unsafe fn apply_live_inforom_retired_pages(
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
         {
-            if let Ok((_, n)) = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries(
-                &scratch.obj_buf[..len],
-                &mut scratch.pbl_ecc_on_pages,
-                &mut scratch.pbl_ecc_off_pages,
-                &mut scratch.pbl_sources,
-            ) {
+            if let Ok((_, n)) =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.pbl_ecc_on_pages,
+                    &mut scratch.pbl_ecc_off_pages,
+                    &mut scratch.pbl_sources,
+                )
+            {
                 scratch.pbl_entry_count = n;
             }
         }

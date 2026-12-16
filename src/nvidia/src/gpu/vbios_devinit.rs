@@ -866,16 +866,22 @@ pub fn inforom_first_nonzero_parity(words: &[u32]) -> bool {
     false
 }
 
-/// Parses and checksum-validates an 8-byte InfoROM object header.
-pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus> {
+/// Parses an 8-byte InfoROM object header, optionally verifying the inner object
+/// checksum byte. Flat-ROM callers must pass `verify_checksum = true`; GP100
+/// block-FS callers already verify per-block checksums and pass `false` because
+/// the block-FS format does not maintain the inner object checksum byte.
+fn parse_inforom_header_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+) -> Result<InfoRomObjectHeader, NvStatus> {
     if raw.len() < 8 {
         return Err(NvStatus(0x25));
     }
-    let size = u16::from_le_bytes([raw[5], raw[6]]);
+    let size = crate::le::idx::u16(raw, 5);
     if (size as usize) < 8 || (size as usize) > raw.len() {
         return Err(NvStatus(0x25));
     }
-    if !inforom_verify_checksum(&raw[..size as usize]) {
+    if verify_checksum && !inforom_verify_checksum(&raw[..size as usize]) {
         return Err(NvStatus(0x25));
     }
     Ok(InfoRomObjectHeader {
@@ -885,6 +891,11 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
         size,
         checksum: raw[7],
     })
+}
+
+/// Parses and checksum-validates an 8-byte InfoROM object header.
+pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus> {
+    parse_inforom_header_with_checksum(raw, true)
 }
 
 /// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
@@ -1056,7 +1067,20 @@ pub fn parse_inforom_pbl_entries(
     out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
     out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
-    let header = parse_inforom_header(raw)?;
+    parse_inforom_pbl_entries_with_checksum(raw, true, out_ecc_on, out_ecc_off, out_sources)
+}
+
+/// Like [`parse_inforom_pbl_entries`], but allows callers that already validated
+/// per-block checksums (GP100/GV100 block-FS InfoROM) to skip the inner object
+/// checksum byte, which the block-FS format does not maintain.
+pub fn parse_inforom_pbl_entries_with_checksum(
+    raw: &[u8],
+    verify_checksum: bool,
+    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
     if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
         return Err(NvStatus(0x25));
     }
