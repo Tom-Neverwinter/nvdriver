@@ -24,7 +24,7 @@
    - When an attributed GPU faults under a real workload, `nvdriver-tune` persists the demotion durably to `/var/lib/nvdriver/profiles.conf` first and then steps that card down live via sysfs.
 5. **Respects manual overrides and opt-out:**
    - Explicit non-default settings in `/etc/modprobe.d/*.conf` (including `v100_p0_gpc_ndiv=0`, non-zero `*_hbm_ndiv`, and explicit or domainless wildcard `*_map=...` entries) are detected and left untouched.
-   - Set `NVDRIVER_AUTO_TUNE=0` in the environment, in `/etc/default/nvdriver-tune`, or run `AUTO_TUNE=0 ./install.sh` / `NVDRIVER_AUTO_TUNE=0 ./install.sh` to opt out completely.
+   - Set `NVDRIVER_AUTO_TUNE=0` in the environment, in `/etc/default/nvdriver-tune` (canonical `KEY=VALUE` lines with optional matching quotes; no inline comments), or run `AUTO_TUNE=0 ./install.sh` / `NVDRIVER_AUTO_TUNE=0 ./install.sh` to opt out. The installer persists explicit opt-outs to `/etc/default/nvdriver-tune`, preserves them on plain reinstalls, and stops and verifies `nvdriver-tune.service` is disabled (aborting if an existing unit cannot be disabled).
 
 ## CLI commands
 

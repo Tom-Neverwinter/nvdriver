@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, clear_sysfs_entries_for_profiles, reconcile_and_apply, run_watch_loop,
-    LinuxBackend, TuneBackend,
+    calibrate_gpus, clear_sysfs_entries_for_profiles, matches_gpu_filter, matches_profile_filter,
+    reconcile_and_apply, run_watch_loop, LinuxBackend, TuneBackend,
 };
 use nvdriver_tune::gpu::{normalize_bdf, GpuFamily};
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
@@ -141,9 +141,8 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
     let mut removed_bdfs: Vec<(GpuFamily, String)> = Vec::new();
     let before = store.profiles.len();
     if let Some(target) = filter {
-        let norm_bdf = normalize_bdf(target);
         store.profiles.retain(|id, p| {
-            let matches = id == target || norm_bdf.as_deref().is_some_and(|b| p.last_bdf == b);
+            let matches = matches_profile_filter(p, &discovered, Some(target));
             if matches {
                 // Only retire a historical BDF if no OTHER discovered GPU currently occupies it
                 // so resetting a removed/moved card by hardware ID never clears a successor's override.
@@ -160,7 +159,7 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
         });
         // Also retire any live sysfs entry for a matching discovered GPU even if no profile was saved.
         for g in &discovered {
-            if g.id == target || norm_bdf.as_deref().is_some_and(|b| g.bdf == b) {
+            if matches_gpu_filter(g, Some(target)) {
                 removed_bdfs.push((g.family, g.bdf.clone()));
             }
         }

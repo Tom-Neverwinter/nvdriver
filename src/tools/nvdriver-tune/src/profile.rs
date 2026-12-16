@@ -312,6 +312,8 @@ impl GpuProfile {
                     return None;
                 }
                 self.hbm_ndiv = next;
+                // A newer non-terminal HBM demotion supersedes any stale interrupted-probe restore.
+                self.pending_restore_hbm = None;
                 self.status = ProfileStatus::Demoted;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -368,6 +370,8 @@ impl GpuProfile {
                     return None;
                 }
                 self.gpc_ndiv = next;
+                // A newer non-terminal GPC demotion supersedes any stale interrupted-probe restore.
+                self.pending_restore_gpc = None;
                 self.status = ProfileStatus::Demoted;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();

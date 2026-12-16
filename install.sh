@@ -47,6 +47,41 @@ if [ -z "${LOAD_DESKTOP_KMS+x}" ]; then
 fi
 BUILD_BRIDGES=${BUILD_BRIDGES:-1}
 BIND_DEV_NODES=${BIND_DEV_NODES:-1}
+# Reads `/etc/default/nvdriver-tune` using the same grammar as `nvdriver-tune` CLI and systemd
+# `EnvironmentFile`: whole-line `#`/`;` comments only, optional matching quotes, last assignment wins.
+# Returns 0 if the saved policy explicitly disables auto-tuning, 1 otherwise.
+saved_auto_tune_disabled() {
+  local file=/etc/default/nvdriver-tune
+  [ -f "$file" ] || return 1
+  local line key val disabled=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case "$line" in
+      ''|'#'*|';'*) continue ;;
+    esac
+    case "$line" in
+      *=*)
+        key=${line%%=*}
+        val=${line#*=}
+        key=${key%"${key##*[![:space:]]}"}
+        val=${val#"${val%%[![:space:]]*}"}
+        if [ "$key" = "NVDRIVER_AUTO_TUNE" ]; then
+          case "$val" in
+            \"*\") val=${val#\"}; val=${val%\"} ;;
+            \'*\') val=${val#\'}; val=${val%\'} ;;
+          esac
+          case "$val" in
+            0|false|FALSE|no|NO) disabled=0 ;;
+            *) disabled=1 ;;
+          esac
+        fi
+        ;;
+    esac
+  done < "$file"
+  return "$disabled"
+}
+
 CONFIGURE_MODPROBE=${CONFIGURE_MODPROBE:-1}
 CONFIGURE_UDEV=${CONFIGURE_UDEV:-1}
 AUTO_TUNE_EXPLICIT=0
@@ -58,8 +93,7 @@ elif [ -n "${NVDRIVER_AUTO_TUNE:-}" ]; then
     0|false|FALSE|no|NO) AUTO_TUNE=0 ;;
     *) AUTO_TUNE=1 ;;
   esac
-elif [ -f /etc/default/nvdriver-tune ] &&
-     grep -Eq '^[[:space:]]*NVDRIVER_AUTO_TUNE=(0|false|FALSE|no|NO)[[:space:]]*$' /etc/default/nvdriver-tune; then
+elif saved_auto_tune_disabled; then
   # Preserve an existing operator opt-out across plain reinstalls unless overridden explicitly.
   AUTO_TUNE=0
 else
@@ -267,7 +301,7 @@ acquire_policy_lock() {
   trap release_policy_lock EXIT
 }
 if [ "$CONFIGURE_MODPROBE" = "1" ] || [ "$CONFIGURE_UDEV" = "1" ] || [ "$BIND_DEV_NODES" = "1" ] ||
-   [ "$AUTO_TUNE" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
+   [ "$AUTO_TUNE" = "1" ] || [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-devnodes.service ] ||
    [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; then
   # The binder reconcile below writes systemd state even when every configuration
   # switch is off, so an existing unit puts that run in the same lock domain as an
@@ -638,16 +672,18 @@ WantedBy=multi-user.target
 EOF
   sudo systemctl daemon-reload 2>/dev/null || true
 fi
-if command -v systemctl >/dev/null 2>&1 && { [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; }; then
+if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; then
   # Under the policy lock, refresh inherited AUTO_TUNE from the saved policy when neither
   # AUTO_TUNE nor NVDRIVER_AUTO_TUNE was explicitly supplied, so a concurrent run's decision wins.
   if [ "$AUTO_TUNE_EXPLICIT" = "0" ] && [ -f /etc/default/nvdriver-tune ]; then
-    if grep -Eq '^[[:space:]]*NVDRIVER_AUTO_TUNE=(0|false|FALSE|no|NO)[[:space:]]*$' /etc/default/nvdriver-tune; then
+    if saved_auto_tune_disabled; then
       AUTO_TUNE=0
     else
       AUTO_TUNE=1
     fi
   fi
+  # Always persist an explicit opt-out (even on a first install with no unit yet) so a later
+  # plain reinstall preserves the operator's choice.
   if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ ! -f /etc/default/nvdriver-tune ]; then
     sudo mkdir -p /etc/default
     if [ "$AUTO_TUNE" = "1" ]; then
@@ -656,16 +692,20 @@ if command -v systemctl >/dev/null 2>&1 && { [ -e /etc/systemd/system/nvdriver-t
       printf 'NVDRIVER_AUTO_TUNE=0\n' | sudo tee /etc/default/nvdriver-tune >/dev/null
     fi
   fi
-  if [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
     if [ "$AUTO_TUNE" = "1" ] && { [ "$AUTOLOAD" = "1" ] || [ "$CONFIGURE_MODPROBE" = "0" ]; }; then
       sudo systemctl enable nvdriver-tune.service 2>/dev/null || true
     else
-      if sudo systemctl disable nvdriver-tune.service 2>/dev/null; then
+      if sudo systemctl disable nvdriver-tune.service 2>/dev/null &&
+         ! systemctl is-enabled --quiet nvdriver-tune.service 2>/dev/null; then
         if [ "$AUTO_TUNE" != "1" ]; then
           echo "note: nvdriver-tune.service is disabled (AUTO_TUNE=0)"
         else
           echo "note: nvdriver-tune.service is installed but not enabled (AUTOLOAD=0: trial boot)"
         fi
+      elif [ "$AUTO_TUNE" != "1" ]; then
+        echo "ABORT: failed to disable existing nvdriver-tune.service under AUTO_TUNE=0; stop and remove it before continuing." >&2
+        exit 1
       else
         echo "WARN: failed to disable nvdriver-tune.service; check 'systemctl is-enabled nvdriver-tune.service'." >&2
       fi
@@ -725,12 +765,7 @@ if [ -e /etc/systemd/system/nvdriver-tune.service ] && command -v systemctl >/de
   # Re-check the persisted operator policy under the policy lock so an earlier opted-in
   # install cannot start nvdriver-tune after a later AUTO_TUNE=0 / NVDRIVER_AUTO_TUNE=0 run.
   acquire_policy_lock
-  TUNE_POLICY_OPT_OUT=0
-  if [ -f /etc/default/nvdriver-tune ] &&
-     grep -Eq '^[[:space:]]*NVDRIVER_AUTO_TUNE=(0|false|FALSE|no|NO)[[:space:]]*$' /etc/default/nvdriver-tune; then
-    TUNE_POLICY_OPT_OUT=1
-  fi
-  if [ "$AUTO_TUNE" = "1" ] && [ "$TUNE_POLICY_OPT_OUT" = "0" ] && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
+  if [ "$AUTO_TUNE" = "1" ] && ! saved_auto_tune_disabled && [ -e /etc/systemd/system/nvdriver-tune.service ]; then
     sudo systemctl start nvdriver-tune.service 2>/dev/null || true
   fi
   release_policy_lock

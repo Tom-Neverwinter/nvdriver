@@ -228,6 +228,28 @@ LOOP:
     fma.rn.f32 %f14, %f14, %f17, %f19;
     fma.rn.f32 %f15, %f15, %f17, %f19;
 
+    // Fold forward-pass accumulators into `%r6` BEFORE the coupling pass so forward-pass
+    // transients that coupling could round away still alter the signature.
+    shl.b32 %r7, %r6, 1;
+    shr.b32 %r8, %r6, 31;
+    or.b32  %r6, %r7, %r8;
+    mov.b32 %r9, %f0;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f1;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f2;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f3;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f4;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f5;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f6;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f7;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f8;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f9;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f10; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f11; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f12; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f13; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f14; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f15; xor.b32 %r6, %r6, %r9;
+
     fma.rn.f32 %f0,  %f0,  %f18, %f1;
     fma.rn.f32 %f1,  %f1,  %f18, %f2;
     fma.rn.f32 %f2,  %f2,  %f18, %f3;
@@ -311,6 +333,10 @@ pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> (f32, u32) {
     for _ in 0..iters {
         for slot in &mut f {
             *slot = slot.mul_add(f17, f19);
+        }
+        sig = sig.rotate_left(1);
+        for slot in &f {
+            sig ^= slot.to_bits();
         }
         for i in 0..15 {
             f[i] = f[i].mul_add(f18, f[i + 1]);
@@ -551,25 +577,31 @@ struct TeardownHandles {
 unsafe impl Send for TeardownHandles {}
 
 impl TeardownHandles {
-    /// Releases all CUDA resources and returns `true` only when `cuCtxDestroy` succeeded (or no
-    /// context was created), confirming the GPU is safe to probe again.
-    fn destroy(mut self) -> bool {
-        let mut ctx_ok = true;
+    /// Releases all CUDA resources. Returns `true` only when `cuCtxDestroy` succeeded (or no
+    /// context was created). When `cuCtxDestroy` fails, keeps `self.ctx` non-null so the teardown
+    /// worker can retry destruction cleanly.
+    fn destroy_step(&mut self) -> bool {
         unsafe {
             if !self.event.is_null() {
                 let _ = (self.api.cu_event_destroy)(self.event);
+                self.event = ptr::null_mut();
             }
             for b in self.bufs.drain(..) {
                 let _ = (self.api.cu_mem_free)(b);
             }
             if !self.module.is_null() {
                 let _ = (self.api.cu_mod_unload)(self.module);
+                self.module = ptr::null_mut();
             }
             if !self.ctx.is_null() {
-                ctx_ok = (self.api.cu_ctx_destroy)(self.ctx) == CUDA_SUCCESS;
+                if (self.api.cu_ctx_destroy)(self.ctx) == CUDA_SUCCESS {
+                    self.ctx = ptr::null_mut();
+                    return true;
+                }
+                return false;
             }
         }
-        ctx_ok
+        true
     }
 }
 
@@ -594,13 +626,27 @@ impl CuContextGuard {
         thread::Builder::new()
             .name("nvdriver-tune-cu-teardown".into())
             .spawn(move || {
-                if let Ok((handles, done_tx)) = teardown_rx.recv() {
+                if let Ok((mut handles, done_tx)) = teardown_rx.recv() {
                     let bdf_key = handles.bdf.clone();
-                    let ok = handles.destroy();
-                    if ok {
+                    let first_ok = handles.destroy_step();
+                    if first_ok {
                         clear_teardown_pending(&bdf_key);
+                        let _ = done_tx.send(true);
+                        return;
                     }
-                    let _ = done_tx.send(ok);
+                    let _ = done_tx.send(false);
+                    // Keep retrying `cuCtxDestroy` in the background until cleanup is confirmed so
+                    // `UNCONFIRMED_TEARDOWN_GPUS` always has an active cleanup owner.
+                    for _ in 0..60 {
+                        thread::sleep(Duration::from_secs(1));
+                        if handles.destroy_step() {
+                            clear_teardown_pending(&bdf_key);
+                            return;
+                        }
+                    }
+                    eprintln!(
+                        "nvdriver-tune: CUDA context teardown on {bdf_key} remained unconfirmed after retries"
+                    );
                 }
             })
             .map_err(|e| format!("failed to spawn CUDA teardown worker: {e}"))?;
@@ -696,7 +742,8 @@ impl CuContextGuard {
             match st {
                 CUDA_SUCCESS => {
                     self.work_in_flight = false;
-                    sample_clock();
+                    // Do NOT call `sample_clock()` after `CUDA_SUCCESS`: only samples taken while
+                    // the slice is actively in flight (`CUDA_ERROR_NOT_READY`) count as in-work.
                     return Ok(());
                 }
                 CUDA_ERROR_NOT_READY => {
@@ -730,7 +777,7 @@ impl CuContextGuard {
 impl Drop for CuContextGuard {
     fn drop(&mut self) {
         let bdf = self.bdf.clone();
-        let handles = TeardownHandles {
+        let mut handles = TeardownHandles {
             api: Arc::clone(&self.api),
             bdf: bdf.clone(),
             ctx: std::mem::replace(&mut self.ctx, ptr::null_mut()),
@@ -752,11 +799,22 @@ impl Drop for CuContextGuard {
             }
             return;
         }
-        // Normal synchronous cleanup when all GPU work has cleanly completed (worker exits on tx drop).
-        drop(self.teardown_tx.take());
-        if !handles.destroy() {
+        // Normal synchronous cleanup when all GPU work has cleanly completed. If `cuCtxDestroy`
+        // unexpectedly fails, hand the remaining context to the pre-spawned teardown worker so
+        // `UNCONFIRMED_TEARDOWN_GPUS` always has an active cleanup retry path.
+        if !handles.destroy_step() {
             mark_teardown_pending(&bdf);
+            if let Some(tx) = self.teardown_tx.take() {
+                let (done_tx, done_rx) = mpsc::channel();
+                if tx.send((handles, done_tx)).is_ok() {
+                    if let Ok(true) = done_rx.recv_timeout(TEARDOWN_TIMEOUT) {
+                        clear_teardown_pending(&bdf);
+                    }
+                }
+            }
+            return;
         }
+        drop(self.teardown_tx.take());
     }
 }
 
@@ -1146,6 +1204,44 @@ mod tests {
             }
             prev = Some((val.to_bits(), sig));
         }
+    }
+
+    #[test]
+    fn sm_stress_signature_detects_forward_pass_low_bit_transient() {
+        let (_, ref_sig) = sm_lrf_reference_lane(0, SM_PROBE_ITERS, SM_PROBE_ALPHA);
+        // Inject a single 1-ULP flip in forward-pass accumulator `f[0]` on iteration 0 and verify
+        // the signature captures it even though later contractive steps damp the final float.
+        let f18 = SM_PROBE_ALPHA;
+        let f17 = 0.25f32;
+        let f19 = 1.0f32 / 256.0f32;
+        let step = f32::from_bits(0x3D00_0000);
+        let mut f = [0.0f32; 16];
+        f[0] = f19;
+        for i in 1..16 {
+            f[i] = f[i - 1] + step;
+        }
+        let mut sig: u32 = 0;
+        for iter in 0..SM_PROBE_ITERS {
+            for slot in &mut f {
+                *slot = slot.mul_add(f17, f19);
+            }
+            if iter == 0 {
+                f[0] = f32::from_bits(f[0].to_bits() ^ 1);
+            }
+            sig = sig.rotate_left(1);
+            for slot in &f {
+                sig ^= slot.to_bits();
+            }
+            for i in 0..15 {
+                f[i] = f[i].mul_add(f18, f[i + 1]);
+            }
+            f[15] = f[15].mul_add(f18, f[0]);
+            sig = sig.rotate_left(1);
+            for slot in &f {
+                sig ^= slot.to_bits();
+            }
+        }
+        assert_ne!(sig, ref_sig);
     }
 
     #[test]

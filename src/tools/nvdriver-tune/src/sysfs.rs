@@ -79,6 +79,12 @@ pub struct BdfClockMap {
     pub entries: Vec<(BdfSelector, u16)>,
 }
 
+/// Trims ASCII whitespace only, matching the kernel's `trim_ascii` so non-ASCII spaces such as
+/// U+00A0 (no-break space) that the kernel rejects are not normalized into active entries.
+fn ascii_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_ascii_whitespace())
+}
+
 impl BdfClockMap {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -89,19 +95,19 @@ impl BdfClockMap {
     /// preserving explicit-domain vs domainless wildcard selectors.
     pub fn parse(raw: &str) -> Self {
         let mut entries = Vec::new();
-        for token in raw.trim().split(',') {
-            let tok = token.trim();
+        for token in ascii_trim(raw).split(',') {
+            let tok = ascii_trim(token);
             if tok.is_empty() {
                 continue;
             }
             let Some((k, v)) = tok.split_once('=') else {
                 continue;
             };
-            let Some(sel) = BdfSelector::parse(k.trim()) else {
+            let Some(sel) = BdfSelector::parse(ascii_trim(k)) else {
                 continue;
             };
             // Match kernel `hbm_clock::parse_dec_u32`: accept ASCII decimal digits only (reject `+82`).
-            let v_trimmed = v.trim();
+            let v_trimmed = ascii_trim(v);
             if v_trimmed.is_empty() || !v_trimmed.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
@@ -504,14 +510,17 @@ mod tests {
     #[test]
     fn bdf_map_preserves_domain_selectors_and_last_match_precedence() {
         // Domainless `81:00.0=74` matches both domain 0 and domain 1; explicit `0000:81:00.0=82`
-        // overrides only domain 0 while leaving domain 1 at 74. Spaces around `=` are preserved,
-        // while non-digit values like `+82` (ignored by kernel `parse_dec_u32`) are rejected.
-        let mut map = BdfClockMap::parse("81:00.0 = 74, 0000:B3:00.0 = 65, 0000:82:00.0 = +82");
+        // overrides only domain 0 while leaving domain 1 at 74. ASCII spaces around `=` are
+        // accepted, while `+82` and Unicode NBSP (`\u{00a0}`) are rejected (matching the kernel).
+        let mut map = BdfClockMap::parse(
+            "81:00.0 = 74, 0000:B3:00.0 = 65, 0000:82:00.0 = +82, 0000:83:00.0 =\u{00a0}70",
+        );
         assert_eq!(map.effective_value("0000:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0001:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0000:b3:00.0"), Some(65));
         assert_eq!(map.effective_value("0001:b3:00.0"), None);
         assert_eq!(map.effective_value("0000:82:00.0"), None);
+        assert_eq!(map.effective_value("0000:83:00.0"), None);
         assert_eq!(map.format_checked().unwrap(), "81:00.0=74,0000:b3:00.0=65");
 
         map.set_exact("0000:81:00.0", 82).unwrap();
