@@ -100,7 +100,12 @@ impl BdfClockMap {
             let Some(sel) = BdfSelector::parse(k.trim()) else {
                 continue;
             };
-            if let Ok(val) = v.trim().parse::<u16>() {
+            // Match kernel `hbm_clock::parse_dec_u32`: accept ASCII decimal digits only (reject `+82`).
+            let v_trimmed = v.trim();
+            if v_trimmed.is_empty() || !v_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(val) = v_trimmed.parse::<u16>() {
                 entries.push((sel, val));
             }
         }
@@ -499,12 +504,14 @@ mod tests {
     #[test]
     fn bdf_map_preserves_domain_selectors_and_last_match_precedence() {
         // Domainless `81:00.0=74` matches both domain 0 and domain 1; explicit `0000:81:00.0=82`
-        // overrides only domain 0 while leaving domain 1 at 74. Spaces around `=` are preserved.
-        let mut map = BdfClockMap::parse("81:00.0 = 74, 0000:B3:00.0 = 65");
+        // overrides only domain 0 while leaving domain 1 at 74. Spaces around `=` are preserved,
+        // while non-digit values like `+82` (ignored by kernel `parse_dec_u32`) are rejected.
+        let mut map = BdfClockMap::parse("81:00.0 = 74, 0000:B3:00.0 = 65, 0000:82:00.0 = +82");
         assert_eq!(map.effective_value("0000:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0001:81:00.0"), Some(74));
         assert_eq!(map.effective_value("0000:b3:00.0"), Some(65));
         assert_eq!(map.effective_value("0001:b3:00.0"), None);
+        assert_eq!(map.effective_value("0000:82:00.0"), None);
         assert_eq!(map.format_checked().unwrap(), "81:00.0=74,0000:b3:00.0=65");
 
         map.set_exact("0000:81:00.0", 82).unwrap();

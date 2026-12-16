@@ -12,7 +12,10 @@ use crate::gpu::{
     GpuFamily, HwmonSample,
 };
 use crate::kmsg::{FaultEvent, FaultKind, KmsgTail};
-use crate::profile::{now_epoch, ClockDomain, GpuProfile, ProfileStatus, ProfileStore, StateLock};
+use crate::profile::{
+    now_epoch, ClockDomain, GpuProfile, ProfileStatus, ProfileStore, RestoreTarget,
+    SaveAtomicError, StateLock,
+};
 use crate::sys;
 use crate::sysfs::{
     is_gpu_open_by_other_process, load_modprobe_overrides, read_param, read_v100_pmu_volt,
@@ -54,6 +57,7 @@ pub trait TuneBackend {
         entries: &BdfClockMap,
     ) -> Result<(), SysfsWriteError>;
     fn drain_kmsg_events(&mut self) -> Vec<FaultEvent>;
+    fn requeue_kmsg_events(&mut self, events: Vec<FaultEvent>);
     fn settle_clock_change(&mut self, gpu: &DiscoveredGpu, domain: ClockDomain, target_ndiv: u16);
     fn probe_hbm(&mut self, gpu: &DiscoveredGpu, ndiv: u16, multi_gv100: bool) -> ProbeOutcome;
     fn probe_gpc(&mut self, gpu: &DiscoveredGpu, ndiv: u16, multi_gv100: bool) -> ProbeOutcome;
@@ -214,6 +218,9 @@ impl TuneBackend for LinuxBackend {
     /// Distinguishes unknown from idle: missing device minor, unreadable `/proc`, missing
     /// temperature, or missing GPU utilization are treated as busy (unsafe to probe).
     fn is_gpu_busy(&self, gpu: &DiscoveredGpu) -> bool {
+        if bench::is_gpu_teardown_pending(&gpu.bdf) {
+            return true;
+        }
         let Some(minor) = gpu.minor else {
             return true;
         };
@@ -255,6 +262,13 @@ impl TuneBackend for LinuxBackend {
 
     fn drain_kmsg_events(&mut self) -> Vec<FaultEvent> {
         self.pull_raw_kmsg()
+    }
+
+    fn requeue_kmsg_events(&mut self, events: Vec<FaultEvent>) {
+        // Prepend preserved events ahead of any newer queued events to maintain chronological order.
+        for ev in events.into_iter().rev() {
+            self.pending_kmsg.push_front(ev);
+        }
     }
 
     fn settle_clock_change(&mut self, gpu: &DiscoveredGpu, domain: ClockDomain, target_ndiv: u16) {
@@ -368,22 +382,33 @@ fn save_if_enabled(store: &ProfileStore, state_path: Option<&Path>) -> io::Resul
     Ok(())
 }
 
-/// Writes `val` (`Some(n)` with `n > 0` sets exact BDF, `None` or `Some(0)` removes exact BDF)
-/// into `param`, preserving all other entries and skipping no-op writes unless `force_write`.
+fn save_if_enabled_classified(
+    store: &ProfileStore,
+    state_path: Option<&Path>,
+) -> Result<(), SaveAtomicError> {
+    if let Some(p) = state_path {
+        store.save_atomic_classified(p)?;
+    }
+    Ok(())
+}
+
+/// Applies `target` (`RestoreTarget::Set(v)` preserves explicit `0`, `RestoreTarget::Remove`
+/// deletes the exact BDF entry) into `param`, preserving all other entries and skipping no-op
+/// writes unless `force_write`.
 fn update_single_gpu_param_classified<B: TuneBackend>(
     backend: &mut B,
     param: &str,
     bdf: &str,
-    val: Option<u16>,
+    target: RestoreTarget,
     force_write: bool,
 ) -> Result<(), SysfsWriteError> {
     let mut map = backend
         .read_sysfs_map(param)
         .map_err(SysfsWriteError::rejected)?;
     let before = map.clone();
-    match val.filter(|&v| v > 0) {
-        Some(v) => map.set_exact(bdf, v).map_err(SysfsWriteError::rejected)?,
-        None => {
+    match target {
+        RestoreTarget::Set(v) => map.set_exact(bdf, v).map_err(SysfsWriteError::rejected)?,
+        RestoreTarget::Remove => {
             map.remove_exact(bdf);
         }
     }
@@ -397,11 +422,18 @@ fn update_single_gpu_param<B: TuneBackend>(
     backend: &mut B,
     param: &str,
     bdf: &str,
-    val: Option<u16>,
+    target: RestoreTarget,
     force_write: bool,
 ) -> io::Result<()> {
-    update_single_gpu_param_classified(backend, param, bdf, val, force_write)
+    update_single_gpu_param_classified(backend, param, bdf, target, force_write)
         .map_err(|e| e.io_error)
+}
+
+fn restore_target_from_opt(val: Option<u16>) -> RestoreTarget {
+    match val {
+        Some(v) => RestoreTarget::Set(v),
+        None => RestoreTarget::Remove,
+    }
 }
 
 /// Reconciles any crash breadcrumbs left from an interrupted probe, retries pending restores,
@@ -413,13 +445,41 @@ pub fn reconcile_and_apply<B: TuneBackend>(
     store: &mut ProfileStore,
     state_path: Option<&Path>,
 ) -> io::Result<RunReport> {
+    reconcile_and_apply_filtered(backend, store, state_path, None)
+}
+
+/// Same as [`reconcile_and_apply`], scoped strictly to `filter_gpu` when provided so a single-GPU
+/// `calibrate --gpu` / `watch --gpu` invocation never alters other GPUs' profiles or sysfs entries.
+pub fn reconcile_and_apply_filtered<B: TuneBackend>(
+    backend: &mut B,
+    store: &mut ProfileStore,
+    state_path: Option<&Path>,
+    filter_gpu: Option<&str>,
+) -> io::Result<RunReport> {
     let mut report = RunReport::default();
     let gpus = backend.discover_gpus();
     let overrides = backend.manual_overrides();
     let pmu_volt = backend.v100_pmu_volt_enabled();
 
+    let matches_profile_filter = |prof: &GpuProfile| -> bool {
+        let Some(target) = filter_gpu else {
+            return true;
+        };
+        if prof.id == target || prof.last_bdf == target {
+            return true;
+        }
+        if normalize_bdf(target).is_some_and(|b| b == prof.last_bdf) {
+            return true;
+        }
+        gpus.iter()
+            .any(|g| g.id == prof.id && matches_gpu_filter(g, Some(target)))
+    };
+
     let mut dirty = false;
     for prof in store.profiles.values_mut() {
+        if !matches_profile_filter(prof) {
+            continue;
+        }
         if prof.reconcile_crash_breadcrumb(pmu_volt) {
             report.reconciled_crashes += 1;
             dirty = true;
@@ -433,9 +493,12 @@ pub fn reconcile_and_apply<B: TuneBackend>(
         }
     }
 
-    // Persist old BDFs durably in `pending_retire_bdf` when a stable-identity card moved slots,
-    // so retries still retire the old entry even if the process stops or a map write fails.
+    // Persist old BDFs durably in `pending_retire_bdfs` (appending, never overwriting unfinished
+    // retirements across repeated moves) so retries still retire every stale entry.
     for gpu in &gpus {
+        if !matches_gpu_filter(gpu, filter_gpu) {
+            continue;
+        }
         // Never persist or restore silicon profiles keyed solely by PCI slot (`bdf:...`).
         if !gpu.has_stable_identity() {
             continue;
@@ -445,9 +508,17 @@ pub fn reconcile_and_apply<B: TuneBackend>(
             GpuProfile::new_for_gpu(gpu)
         });
         if entry.last_bdf != gpu.bdf || entry.pci_device != gpu.pci_device {
-            if !entry.last_bdf.is_empty() && entry.last_bdf != gpu.bdf {
-                entry.pending_retire_bdf = Some(entry.last_bdf.clone());
+            if !entry.last_bdf.is_empty()
+                && entry.last_bdf != gpu.bdf
+                && !entry
+                    .pending_retire_bdfs
+                    .iter()
+                    .any(|b| b == &entry.last_bdf)
+            {
+                entry.pending_retire_bdfs.push(entry.last_bdf.clone());
             }
+            // If card moved back into a BDF that was pending retirement, cancel that retirement.
+            entry.pending_retire_bdfs.retain(|b| b != &gpu.bdf);
             entry.touch_metadata(gpu);
             dirty = true;
         }
@@ -457,8 +528,9 @@ pub fn reconcile_and_apply<B: TuneBackend>(
         save_if_enabled(store, state_path)?;
     }
 
-    let (applied, synced_dirty) =
-        apply_profiles_to_sysfs_inner(backend, store, &gpus, &overrides, pmu_volt, state_path)?;
+    let (applied, synced_dirty) = apply_profiles_to_sysfs_inner(
+        backend, store, &gpus, &overrides, pmu_volt, state_path, filter_gpu,
+    )?;
     if synced_dirty {
         save_if_enabled(store, state_path)?;
     }
@@ -470,9 +542,9 @@ pub fn reconcile_and_apply<B: TuneBackend>(
 /// the corresponding sysfs `*_ndiv_map` parameters while:
 /// - Respecting manual `/etc/modprobe.d` overrides (including domainless wildcards & `gpc=0`).
 /// - Skipping GPUs without stable identity (`bdf:...`) or live-calibration support (GP100/GA100).
-/// - Durably retiring stale BDF entries from moved cards so an unprofiled successor never inherits them.
+/// - Durably retiring stale BDF entries from moved cards per domain so an unprofiled successor never inherits them.
 /// - Detecting autonomous driver HBM backoff (live clock < already-submitted map ceiling),
-///   persisting the downward sync BEFORE writing sysfs so an interruption cannot replay the old ceiling.
+///   persisting the downward sync BEFORE writing sysfs and re-checking live clock before write.
 /// - Tracking pending sysfs synchronization per clock domain (`pending_sync_hbm` / `pending_sync_gpc`).
 /// - Skipping no-op map writes so `v100_hbm_ndiv_map_gen` is not bumped unnecessarily.
 pub fn apply_profiles_to_sysfs<B: TuneBackend>(
@@ -482,10 +554,19 @@ pub fn apply_profiles_to_sysfs<B: TuneBackend>(
     overrides: &ManualOverrides,
     pmu_volt_enabled: bool,
 ) -> io::Result<()> {
-    let _ = apply_profiles_to_sysfs_inner(backend, store, gpus, overrides, pmu_volt_enabled, None)?;
+    let _ = apply_profiles_to_sysfs_inner(
+        backend,
+        store,
+        gpus,
+        overrides,
+        pmu_volt_enabled,
+        None,
+        None,
+    )?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
@@ -493,6 +574,7 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     overrides: &ManualOverrides,
     pmu_volt_enabled: bool,
     state_path: Option<&Path>,
+    filter_gpu: Option<&str>,
 ) -> io::Result<(usize, bool)> {
     let mut initial_maps: BTreeMap<&'static str, BdfClockMap> = BTreeMap::new();
     let mut pending_maps: BTreeMap<&'static str, BdfClockMap> = BTreeMap::new();
@@ -502,7 +584,9 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     let mut pre_write_dirty = false;
     // (gpu_id, clear_hbm_restore, clear_gpc_restore, clear_sync_hbm, clear_sync_gpc)
     let mut cleared_markers: Vec<(String, bool, bool, bool, bool)> = Vec::new();
-    let mut retired_profile_ids: Vec<String> = Vec::new();
+    let mut retired_targets_done: Vec<(String, String)> = Vec::new();
+    // Autonomous backoff sync targets to re-check against live clock right before map write.
+    let mut backoff_sync_rechecks: Vec<(String, &'static str, u16, GpuFamily)> = Vec::new();
 
     let load_map = |param: &'static str,
                     initial: &mut BTreeMap<&'static str, BdfClockMap>,
@@ -517,28 +601,48 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         Ok(())
     };
 
-    // 1. Retire durable `pending_retire_bdf` entries belonging to cards that moved PCIe slots.
-    // Skip removing an old BDF if a DIFFERENT discovered GPU with a live profile now occupies it.
+    // 1. Retire durable `pending_retire_bdfs` entries per domain.
     let retire_targets: Vec<(String, GpuFamily, String)> = store
         .profiles
         .values()
-        .filter_map(|p| {
-            p.pending_retire_bdf
-                .as_ref()
-                .map(|old| (p.id.clone(), p.family, old.clone()))
+        .filter(|p| {
+            filter_gpu.is_none_or(|f| {
+                p.id == f
+                    || p.last_bdf == f
+                    || normalize_bdf(f).is_some_and(|b| b == p.last_bdf)
+                    || gpus
+                        .iter()
+                        .any(|g| g.id == p.id && matches_gpu_filter(g, Some(f)))
+            })
+        })
+        .flat_map(|p| {
+            p.pending_retire_bdfs
+                .iter()
+                .map(move |old| (p.id.clone(), p.family, old.clone()))
         })
         .collect();
     for (id, family, old_bdf) in &retire_targets {
-        let occupied_by_other_profiled = gpus.iter().any(|g| {
+        // Check successor ownership SEPARATELY for HBM and GPC: preserve a domain's entry only
+        // when another GPU now at `old_bdf` actually owns a ceiling/restore for THAT domain.
+        let successor_owns_hbm = gpus.iter().any(|g| {
             g.bdf == *old_bdf
                 && g.id != *id
                 && g.has_stable_identity()
                 && store
                     .profiles
                     .get(&g.id)
-                    .is_some_and(|p| p.hbm_ndiv != 0 || p.gpc_ndiv != 0)
+                    .is_some_and(|p| p.hbm_ndiv != 0 || p.pending_restore_hbm.is_some())
         });
-        if !occupied_by_other_profiled {
+        let successor_owns_gpc = gpus.iter().any(|g| {
+            g.bdf == *old_bdf
+                && g.id != *id
+                && g.has_stable_identity()
+                && store
+                    .profiles
+                    .get(&g.id)
+                    .is_some_and(|p| p.gpc_ndiv != 0 || p.pending_restore_gpc.is_some())
+        });
+        if !successor_owns_hbm {
             if let Some(hbm_param) = family.hbm_map_param() {
                 if !overrides.is_locked(family.hbm_global_param(), Some(hbm_param), old_bdf) {
                     load_map(hbm_param, &mut initial_maps, &mut pending_maps, backend)?;
@@ -547,6 +651,8 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                     }
                 }
             }
+        }
+        if !successor_owns_gpc {
             if let Some(gpc_param) = family.gpc_map_param() {
                 if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), old_bdf) {
                     load_map(gpc_param, &mut initial_maps, &mut pending_maps, backend)?;
@@ -556,11 +662,14 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                 }
             }
         }
-        retired_profile_ids.push(id.clone());
+        retired_targets_done.push((id.clone(), old_bdf.clone()));
     }
 
     // 2. Apply pending restores and verified saved ceilings for discovered GPUs.
     for gpu in gpus {
+        if !matches_gpu_filter(gpu, filter_gpu) {
+            continue;
+        }
         if !gpu.has_stable_identity() || !gpu.family.supports_live_calibration() {
             continue;
         }
@@ -579,16 +688,23 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
 
         if let Some(hbm_param) = gpu.family.hbm_map_param() {
             if !overrides.is_locked(gpu.family.hbm_global_param(), Some(hbm_param), &gpu.bdf) {
-                if let Some(restore_val) = prof.pending_restore_hbm {
+                if let Some(restore_target) = prof.pending_restore_hbm {
                     load_map(hbm_param, &mut initial_maps, &mut pending_maps, backend)?;
                     let map = pending_maps.get_mut(hbm_param).expect("loaded above");
-                    if restore_val == 0 {
-                        map.remove_exact(&gpu.bdf);
-                    } else {
-                        map.set_exact(&gpu.bdf, restore_val)?;
+                    match restore_target {
+                        RestoreTarget::Remove => {
+                            map.remove_exact(&gpu.bdf);
+                        }
+                        RestoreTarget::Set(v) => {
+                            map.set_exact(&gpu.bdf, v)?;
+                        }
                     }
                     force_write_params.insert(hbm_param);
                     clear_hbm_restore = true;
+                    // Delivering a terminal demotion/restore also satisfies pending HBM sync.
+                    if prof.pending_sync_hbm {
+                        clear_sync_hbm = true;
+                    }
                     gpu_applied = true;
                 } else if prof.hbm_ndiv != 0 {
                     load_map(hbm_param, &mut initial_maps, &mut pending_maps, backend)?;
@@ -628,6 +744,12 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
                                                 map.remove_exact(&gpu.bdf);
                                             } else {
                                                 map.set_exact(&gpu.bdf, next)?;
+                                                backoff_sync_rechecks.push((
+                                                    gpu.bdf.clone(),
+                                                    hbm_param,
+                                                    next,
+                                                    gpu.family,
+                                                ));
                                             }
                                         }
                                     }
@@ -650,16 +772,22 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
 
         if let Some(gpc_param) = gpu.family.gpc_map_param() {
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
-                if let Some(restore_val) = prof.pending_restore_gpc {
+                if let Some(restore_target) = prof.pending_restore_gpc {
                     load_map(gpc_param, &mut initial_maps, &mut pending_maps, backend)?;
                     let map = pending_maps.get_mut(gpc_param).expect("loaded above");
-                    if restore_val == 0 {
-                        map.remove_exact(&gpu.bdf);
-                    } else {
-                        map.set_exact(&gpu.bdf, restore_val)?;
+                    match restore_target {
+                        RestoreTarget::Remove => {
+                            map.remove_exact(&gpu.bdf);
+                        }
+                        RestoreTarget::Set(v) => {
+                            map.set_exact(&gpu.bdf, v)?;
+                        }
                     }
                     force_write_params.insert(gpc_param);
                     clear_gpc_restore = true;
+                    if prof.pending_sync_gpc {
+                        clear_sync_gpc = true;
+                    }
                     gpu_applied = true;
                 } else if prof.gpc_ndiv != 0 {
                     let capped = if !pmu_volt_enabled {
@@ -699,6 +827,35 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
         save_if_enabled(store, state_path)?;
     }
 
+    // Re-check live HBM clock right before submitting an autonomous-backoff sync write: if the
+    // driver backed off even further while we were saving, do NOT submit the now-higher target.
+    for (bdf, param, next_ndiv, family) in &backoff_sync_rechecks {
+        if let Some(live_mhz) = backend.read_hwmon(bdf).mem_clock_mhz {
+            let planned_mhz = family.hbm_ndiv_to_mhz(*next_ndiv);
+            if (live_mhz as f32) < planned_mhz - HBM_CLOCK_TOL_MHZ {
+                // Driver stepped even lower: keep original map entry for this BDF and leave
+                // `pending_sync_hbm` active so the next cycle syncs to the newer lower rung.
+                if let (Some(orig), Some(pending)) =
+                    (initial_maps.get(param), pending_maps.get_mut(param))
+                {
+                    match orig.exact_value(bdf) {
+                        Some(v) => {
+                            let _ = pending.set_exact(bdf, v);
+                        }
+                        None => {
+                            pending.remove_exact(bdf);
+                        }
+                    }
+                }
+                for (id, _, _, csh, _) in &mut cleared_markers {
+                    if store.profiles.get(id).is_some_and(|p| p.last_bdf == *bdf) {
+                        *csh = false;
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Commit only maps that actually changed (or have a pending sync/restore).
     for (param, map) in &pending_maps {
         let unchanged = initial_maps.get(param).is_some_and(|orig| orig == map);
@@ -711,10 +868,11 @@ fn apply_profiles_to_sysfs_inner<B: TuneBackend>(
     }
 
     // Only clear pending recovery/sync/retirement markers AFTER ALL sysfs writes succeeded.
-    for id in retired_profile_ids {
+    for (id, old_bdf) in retired_targets_done {
         if let Some(prof) = store.profiles.get_mut(&id) {
-            if prof.pending_retire_bdf.is_some() {
-                prof.pending_retire_bdf = None;
+            let before = prof.pending_retire_bdfs.len();
+            prof.pending_retire_bdfs.retain(|b| b != &old_bdf);
+            if prof.pending_retire_bdfs.len() != before {
                 store_dirty = true;
             }
         }
@@ -756,7 +914,8 @@ pub fn clear_sysfs_entries_for_profiles<B: TuneBackend>(
         }
         if let Some(hbm_param) = family.hbm_map_param() {
             if !overrides.is_locked(family.hbm_global_param(), Some(hbm_param), bdf) {
-                match update_single_gpu_param(backend, hbm_param, bdf, None, false) {
+                match update_single_gpu_param(backend, hbm_param, bdf, RestoreTarget::Remove, false)
+                {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
@@ -765,7 +924,8 @@ pub fn clear_sysfs_entries_for_profiles<B: TuneBackend>(
         }
         if let Some(gpc_param) = family.gpc_map_param() {
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), bdf) {
-                match update_single_gpu_param(backend, gpc_param, bdf, None, false) {
+                match update_single_gpu_param(backend, gpc_param, bdf, RestoreTarget::Remove, false)
+                {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
@@ -784,6 +944,14 @@ enum LadderResult {
     Exhausted,
 }
 
+fn non_probing_status(st: ProfileStatus) -> ProfileStatus {
+    if st == ProfileStatus::Probing {
+        ProfileStatus::Unprofiled
+    } else {
+        st
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn restore_after_interrupt<B: TuneBackend>(
     backend: &mut B,
@@ -792,10 +960,11 @@ fn restore_after_interrupt<B: TuneBackend>(
     gpu: &DiscoveredGpu,
     domain: ClockDomain,
     param: &str,
-    prior_entry: Option<u16>,
+    prior_target: RestoreTarget,
     prev_status: ProfileStatus,
 ) -> io::Result<()> {
-    match update_single_gpu_param(backend, param, &gpu.bdf, prior_entry, true) {
+    let saved_status = non_probing_status(prev_status);
+    match update_single_gpu_param(backend, param, &gpu.bdf, prior_target, true) {
         Ok(()) => {
             if let Some(prof) = store.profiles.get_mut(&gpu.id) {
                 prof.testing_domain = ClockDomain::None;
@@ -805,7 +974,7 @@ fn restore_after_interrupt<B: TuneBackend>(
                     ClockDomain::Gpc => prof.pending_restore_gpc = None,
                     ClockDomain::None => {}
                 }
-                prof.status = prev_status;
+                prof.status = saved_status;
                 prof.updated_epoch = now_epoch();
             }
             save_if_enabled(store, state_path)?;
@@ -818,11 +987,11 @@ fn restore_after_interrupt<B: TuneBackend>(
                 prof.testing_domain = ClockDomain::None;
                 prof.testing_ndiv = 0;
                 match domain {
-                    ClockDomain::Hbm => prof.pending_restore_hbm = Some(prior_entry.unwrap_or(0)),
-                    ClockDomain::Gpc => prof.pending_restore_gpc = Some(prior_entry.unwrap_or(0)),
+                    ClockDomain::Hbm => prof.pending_restore_hbm = Some(prior_target),
+                    ClockDomain::Gpc => prof.pending_restore_gpc = Some(prior_target),
                     ClockDomain::None => {}
                 }
-                prof.status = prev_status;
+                prof.status = saved_status;
                 prof.updated_epoch = now_epoch();
             }
             let _ = save_if_enabled(store, state_path);
@@ -831,9 +1000,10 @@ fn restore_after_interrupt<B: TuneBackend>(
     }
 }
 
-/// Drains queued kmsg events before a probe step so pre-existing faults on other GPUs are
-/// processed by the live ratchet instead of discarded, while leaving post-write settle faults
-/// intact for the upcoming probe.
+/// Drains queued kmsg events before a probe step so pre-existing faults are processed by the live
+/// ratchet instead of discarded, while leaving post-write settle faults intact for the probe.
+/// If a fault demotion cannot be delivered to sysfs (or fails before save), preserves all
+/// unprocessed events back on the backend queue and defers probing.
 fn flush_kmsg_before_probe<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
@@ -841,8 +1011,27 @@ fn flush_kmsg_before_probe<B: TuneBackend>(
     filter_gpu: Option<&str>,
 ) -> io::Result<()> {
     let events = backend.drain_kmsg_events();
-    for ev in &events {
-        let _ = handle_fault_event(backend, store, state_path, ev, filter_gpu)?;
+    let mut iter = events.into_iter();
+    while let Some(ev) = iter.next() {
+        match handle_fault_event_detailed(backend, store, state_path, &ev, filter_gpu) {
+            Ok(FaultApplyOutcome::Applied | FaultApplyOutcome::Unchanged) => {}
+            Ok(FaultApplyOutcome::DurablePendingSync(e)) => {
+                // Already durably committed: do NOT requeue `ev`, only preserve remaining events.
+                let remaining: Vec<FaultEvent> = iter.collect();
+                if !remaining.is_empty() {
+                    backend.requeue_kmsg_events(remaining);
+                }
+                return Err(e);
+            }
+            Err(e) => {
+                // Failed before durable commit: preserve `ev` AND all remaining events.
+                let mut remaining = Vec::with_capacity(1 + iter.len());
+                remaining.push(ev);
+                remaining.extend(iter);
+                backend.requeue_kmsg_events(remaining);
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -864,12 +1053,15 @@ fn probe_domain_ladder<B: TuneBackend>(
     // queued fault that demotes this GPU/domain governs both candidate selection and restore.
     flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
 
-    let mut prev_status = store
-        .profiles
-        .get(&gpu.id)
-        .map_or(ProfileStatus::Unprofiled, |p| p.status);
+    let mut prev_status = non_probing_status(
+        store
+            .profiles
+            .get(&gpu.id)
+            .map_or(ProfileStatus::Unprofiled, |p| p.status),
+    );
     let mut prior_entry = backend.read_sysfs_map(param)?.exact_value(&gpu.bdf);
     let mut passed_rung: Option<(u16, f32)> = None;
+    let mut failed_rung_active = false;
 
     for &ndiv in ladder {
         // Re-flush any newly queued faults before evaluating each rung, and refresh baseline if
@@ -878,10 +1070,12 @@ fn probe_domain_ladder<B: TuneBackend>(
         flush_kmsg_before_probe(backend, store, state_path, filter_gpu)?;
         let cur_demotions = store.profiles.get(&gpu.id).map_or(0, |p| p.demotions);
         if cur_demotions != prev_demotions {
-            prev_status = store
-                .profiles
-                .get(&gpu.id)
-                .map_or(ProfileStatus::Unprofiled, |p| p.status);
+            prev_status = non_probing_status(
+                store
+                    .profiles
+                    .get(&gpu.id)
+                    .map_or(ProfileStatus::Unprofiled, |p| p.status),
+            );
             prior_entry = backend.read_sysfs_map(param)?.exact_value(&gpu.bdf);
         }
 
@@ -893,14 +1087,16 @@ fn probe_domain_ladder<B: TuneBackend>(
         if !allowed {
             continue;
         }
-        // Ensure our restore target never re-applies a rung that has since been blacklisted.
-        let safe_prior = prior_entry.filter(|&v| {
-            store.profiles.get(&gpu.id).is_none_or(|p| match domain {
-                ClockDomain::Hbm => p.is_hbm_allowed(v),
-                ClockDomain::Gpc => p.is_gpc_allowed(v),
-                ClockDomain::None => true,
-            })
-        });
+        // Ensure our restore target preserves explicit `Some(0)` while never re-applying a rung
+        // that has since been blacklisted.
+        let safe_prior = restore_target_from_opt(prior_entry.filter(|&v| {
+            v == 0
+                || store.profiles.get(&gpu.id).is_none_or(|p| match domain {
+                    ClockDomain::Hbm => p.is_hbm_allowed(v),
+                    ClockDomain::Gpc => p.is_gpc_allowed(v),
+                    ClockDomain::None => true,
+                })
+        }));
         if backend.is_gpu_busy(gpu) {
             restore_after_interrupt(
                 backend,
@@ -924,21 +1120,43 @@ fn probe_domain_ladder<B: TuneBackend>(
         }
         save_if_enabled(store, state_path)?;
 
-        if let Err(write_err) =
-            update_single_gpu_param_classified(backend, param, &gpu.bdf, Some(ndiv), true)
-        {
+        if let Err(write_err) = update_single_gpu_param_classified(
+            backend,
+            param,
+            &gpu.bdf,
+            RestoreTarget::Set(ndiv),
+            true,
+        ) {
             if write_err.confirmed_not_applied {
                 // Candidate never reached the driver: clear breadcrumb so recovery does not
-                // falsely blacklist this rung.
+                // falsely blacklist this untested rung. If an earlier rung ALREADY failed and
+                // remains in the live map, keep `pending_restore_*` set so reconciliation replaces it.
                 if let Some(prof) = store.profiles.get_mut(&gpu.id) {
                     prof.testing_domain = ClockDomain::None;
                     prof.testing_ndiv = 0;
                     prof.status = prev_status;
+                    if failed_rung_active {
+                        match domain {
+                            ClockDomain::Hbm => prof.pending_restore_hbm = Some(safe_prior),
+                            ClockDomain::Gpc => prof.pending_restore_gpc = Some(safe_prior),
+                            ClockDomain::None => {}
+                        }
+                    }
                     prof.updated_epoch = now_epoch();
                 }
                 let _ = save_if_enabled(store, state_path);
             }
             return Err(write_err.io_error);
+        }
+        // New rung reached sysfs; clear any prior failed-rung pending restore while testing it.
+        if failed_rung_active {
+            if let Some(prof) = store.profiles.get_mut(&gpu.id) {
+                match domain {
+                    ClockDomain::Hbm => prof.pending_restore_hbm = None,
+                    ClockDomain::Gpc => prof.pending_restore_gpc = None,
+                    ClockDomain::None => {}
+                }
+            }
         }
 
         backend.settle_clock_change(gpu, domain, ndiv);
@@ -954,14 +1172,17 @@ fn probe_domain_ladder<B: TuneBackend>(
                 if let Some(prof) = store.profiles.get_mut(&gpu.id) {
                     prof.testing_domain = ClockDomain::None;
                     prof.testing_ndiv = 0;
+                    prof.status = prev_status;
                     match domain {
                         ClockDomain::Hbm => {
                             prof.hbm_ndiv = ndiv;
                             prof.hbm_bw_gbps = metric;
+                            prof.pending_restore_hbm = None;
                         }
                         ClockDomain::Gpc => {
                             prof.gpc_ndiv = ndiv;
                             prof.sm_gflops = metric;
+                            prof.pending_restore_gpc = None;
                         }
                         ClockDomain::None => {}
                     }
@@ -983,23 +1204,33 @@ fn probe_domain_ladder<B: TuneBackend>(
                     ndiv,
                     mhz
                 );
+                failed_rung_active = true;
                 if let Some(prof) = store.profiles.get_mut(&gpu.id) {
                     prof.testing_domain = ClockDomain::None;
                     prof.testing_ndiv = 0;
-                    // Never store an unpassed lower rung as a validated ceiling: only keep a
-                    // previously validated ceiling if it is still allowed; otherwise leave unset.
+                    prof.status = prev_status;
+                    // Never store an unpassed lower rung as a validated ceiling, AND keep a
+                    // pending recovery target recorded until the failed rung is replaced in sysfs.
                     match domain {
                         ClockDomain::Hbm => {
                             prof.record_bad_hbm(ndiv);
                             if prof.hbm_ndiv != 0 && !prof.is_hbm_allowed(prof.hbm_ndiv) {
                                 prof.hbm_ndiv = 0;
                             }
+                            let fallback = restore_target_from_opt(
+                                prior_entry.filter(|&v| v == 0 || prof.is_hbm_allowed(v)),
+                            );
+                            prof.pending_restore_hbm = Some(fallback);
                         }
                         ClockDomain::Gpc => {
                             prof.record_bad_gpc(ndiv);
                             if prof.gpc_ndiv != 0 && !prof.is_gpc_allowed(prof.gpc_ndiv) {
                                 prof.gpc_ndiv = 0;
                             }
+                            let fallback = restore_target_from_opt(
+                                prior_entry.filter(|&v| v == 0 || prof.is_gpc_allowed(v)),
+                            );
+                            prof.pending_restore_gpc = Some(fallback);
                         }
                         ClockDomain::None => {}
                     }
@@ -1061,17 +1292,19 @@ fn probe_domain_ladder<B: TuneBackend>(
     }
 
     if let Some((chosen, chosen_metric)) = passed_rung {
-        update_single_gpu_param(backend, param, &gpu.bdf, Some(chosen), false)?;
+        update_single_gpu_param(backend, param, &gpu.bdf, RestoreTarget::Set(chosen), false)?;
         if let Some(prof) = store.profiles.get_mut(&gpu.id) {
             match domain {
                 ClockDomain::Hbm => {
                     prof.hbm_ndiv = chosen;
+                    prof.pending_restore_hbm = None;
                     if chosen_metric > 0.0 {
                         prof.hbm_bw_gbps = chosen_metric;
                     }
                 }
                 ClockDomain::Gpc => {
                     prof.gpc_ndiv = chosen;
+                    prof.pending_restore_gpc = None;
                     if chosen_metric > 0.0 {
                         prof.sm_gflops = chosen_metric;
                     }
@@ -1084,7 +1317,8 @@ fn probe_domain_ladder<B: TuneBackend>(
 
     // No rung passed (ladder exhausted or all rungs blacklisted): revert per-BDF override to
     // driver default and mark profile `Failed` rather than `Calibrated`.
-    let revert_res = update_single_gpu_param(backend, param, &gpu.bdf, None, false);
+    let revert_res =
+        update_single_gpu_param(backend, param, &gpu.bdf, RestoreTarget::Remove, false);
     if let Some(prof) = store.profiles.get_mut(&gpu.id) {
         prof.testing_domain = ClockDomain::None;
         prof.testing_ndiv = 0;
@@ -1092,15 +1326,11 @@ fn probe_domain_ladder<B: TuneBackend>(
         match domain {
             ClockDomain::Hbm => {
                 prof.hbm_ndiv = 0;
-                if revert_res.is_err() {
-                    prof.pending_restore_hbm = Some(0);
-                }
+                prof.pending_restore_hbm = revert_res.is_err().then_some(RestoreTarget::Remove);
             }
             ClockDomain::Gpc => {
                 prof.gpc_ndiv = 0;
-                if revert_res.is_err() {
-                    prof.pending_restore_gpc = Some(0);
-                }
+                prof.pending_restore_gpc = revert_res.is_err().then_some(RestoreTarget::Remove);
             }
             ClockDomain::None => {}
         }
@@ -1111,7 +1341,8 @@ fn probe_domain_ladder<B: TuneBackend>(
     Ok(LadderResult::Exhausted)
 }
 
-/// Restores a GPC isolation setting applied before Stage 1 (HBM) if Stage 1 exits early.
+/// Restores a GPC isolation setting applied before Stage 1 (HBM) if Stage 1 exits early,
+/// honoring any newer SM/GPC demotion that occurred while Stage 1 drained queued faults.
 fn restore_gpc_isolation<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
@@ -1119,10 +1350,26 @@ fn restore_gpc_isolation<B: TuneBackend>(
     gpu: &DiscoveredGpu,
     gpc_param: &str,
     orig_gpc_entry: Option<u16>,
+    gpc_demotions_before: u32,
 ) -> io::Result<()> {
-    if let Err(err) = update_single_gpu_param(backend, gpc_param, &gpu.bdf, orig_gpc_entry, true) {
+    // If an SM fault demoted GPC during Stage 1 (or blacklisted `orig_gpc_entry`), restore the
+    // newer durable GPC safety decision instead of overwriting it with the stale pre-Stage-1 value.
+    let target = match store.profiles.get(&gpu.id) {
+        Some(prof)
+            if prof.demotions != gpc_demotions_before
+                || orig_gpc_entry.is_some_and(|v| v != 0 && !prof.is_gpc_allowed(v)) =>
+        {
+            if prof.gpc_ndiv > 0 {
+                RestoreTarget::Set(prof.gpc_ndiv)
+            } else {
+                RestoreTarget::Remove
+            }
+        }
+        _ => restore_target_from_opt(orig_gpc_entry),
+    };
+    if let Err(err) = update_single_gpu_param(backend, gpc_param, &gpu.bdf, target, true) {
         if let Some(prof) = store.profiles.get_mut(&gpu.id) {
-            prof.pending_restore_gpc = Some(orig_gpc_entry.unwrap_or(0));
+            prof.pending_restore_gpc = Some(target);
             prof.updated_epoch = now_epoch();
         }
         let _ = save_if_enabled(store, state_path);
@@ -1140,7 +1387,7 @@ pub fn calibrate_gpus<B: TuneBackend>(
     filter_gpu: Option<&str>,
     force: bool,
 ) -> io::Result<RunReport> {
-    let mut report = reconcile_and_apply(backend, store, state_path)?;
+    let mut report = reconcile_and_apply_filtered(backend, store, state_path, filter_gpu)?;
     let gpus = backend.discover_gpus();
     let overrides = backend.manual_overrides();
     let pmu_volt = backend.v100_pmu_volt_enabled();
@@ -1177,19 +1424,20 @@ pub fn calibrate_gpus<B: TuneBackend>(
         }
 
         // Hold GPC at safe baseline while probing HBM so memory and core stability stay isolated.
-        // Record the original GPC entry so any early HBM exit restores it faithfully.
-        let mut isolated_gpc: Option<(&'static str, Option<u16>)> = None;
+        // Record the original GPC entry & demotion counter so any early HBM exit restores safely.
+        let mut isolated_gpc: Option<(&'static str, Option<u16>, u32)> = None;
         if let Some(gpc_param) = gpu.family.gpc_map_param() {
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
                 let orig_gpc = backend.read_sysfs_map(gpc_param)?.exact_value(&gpu.bdf);
+                let demotions_before = store.profiles.get(&gpu.id).map_or(0, |p| p.demotions);
                 update_single_gpu_param(
                     backend,
                     gpc_param,
                     &gpu.bdf,
-                    Some(gpu.family.safe_gpc_ndiv()),
+                    RestoreTarget::Set(gpu.family.safe_gpc_ndiv()),
                     true,
                 )?;
-                isolated_gpc = Some((gpc_param, orig_gpc));
+                isolated_gpc = Some((gpc_param, orig_gpc, demotions_before));
             }
         }
 
@@ -1211,9 +1459,9 @@ pub fn calibrate_gpus<B: TuneBackend>(
                 let result = match stage1 {
                     Ok(r) => r,
                     Err(e) => {
-                        if let Some((gpc_param, orig_gpc)) = isolated_gpc {
+                        if let Some((gpc_param, orig_gpc, dem_before)) = isolated_gpc {
                             let _ = restore_gpc_isolation(
-                                backend, store, state_path, gpu, gpc_param, orig_gpc,
+                                backend, store, state_path, gpu, gpc_param, orig_gpc, dem_before,
                             );
                         }
                         return Err(e);
@@ -1222,9 +1470,9 @@ pub fn calibrate_gpus<B: TuneBackend>(
                 match result {
                     LadderResult::Completed => {}
                     other => {
-                        if let Some((gpc_param, orig_gpc)) = isolated_gpc {
+                        if let Some((gpc_param, orig_gpc, dem_before)) = isolated_gpc {
                             restore_gpc_isolation(
-                                backend, store, state_path, gpu, gpc_param, orig_gpc,
+                                backend, store, state_path, gpu, gpc_param, orig_gpc, dem_before,
                             )?;
                         }
                         if matches!(other, LadderResult::YieldedBusy) {
@@ -1241,8 +1489,10 @@ pub fn calibrate_gpus<B: TuneBackend>(
             if !overrides.is_locked(Some("v100_p0_gpc_ndiv"), Some(gpc_param), &gpu.bdf) {
                 // Restore original GPC entry before starting Stage 2 so `probe_domain_ladder`
                 // sees the pre-calibration GPC entry as its restore target if Stage 2 yields.
-                if let Some((param, orig_gpc)) = isolated_gpc {
-                    restore_gpc_isolation(backend, store, state_path, gpu, param, orig_gpc)?;
+                if let Some((param, orig_gpc, dem_before)) = isolated_gpc {
+                    restore_gpc_isolation(
+                        backend, store, state_path, gpu, param, orig_gpc, dem_before,
+                    )?;
                 }
                 match probe_domain_ladder(
                     backend,
@@ -1364,11 +1614,21 @@ fn persist_and_apply_demotion<B: TuneBackend>(
             ClockDomain::None => {}
         }
     }
-    // If durable save fails, return `Err` so the caller may retry the event cleanly.
-    save_if_enabled(store, state_path)?;
+    // Distinguish pre-rename failures (safe to retry the fault event) from post-rename directory
+    // sync failures (the new demoted profile is ALREADY visible on disk, so do not replay the event).
+    if let Err(save_err) = save_if_enabled_classified(store, state_path) {
+        if save_err.committed_rename {
+            return Ok(FaultApplyOutcome::DurablePendingSync(save_err.io_error));
+        }
+        return Err(save_err.io_error);
+    }
     // Once saved durably, a sysfs failure returns `DurablePendingSync` so the watcher retries
     // sysfs synchronization of this target instead of re-interpreting the event a second time.
-    let target = (next_ndiv > 0).then_some(next_ndiv);
+    let target = if next_ndiv > 0 {
+        RestoreTarget::Set(next_ndiv)
+    } else {
+        RestoreTarget::Remove
+    };
     if let Err(e) = update_single_gpu_param(backend, param, bdf, target, false) {
         return Ok(FaultApplyOutcome::DurablePendingSync(e));
     }
@@ -1567,25 +1827,23 @@ pub fn handle_fault_event<B: TuneBackend>(
     }
 }
 
-/// Long-running low-overhead watcher (`nvdriver-tune watch`):
-/// 1. Requires `/dev/kmsg` access (when not `--dry-run`) so fault monitoring never runs blind.
-/// 2. Reconciles crash breadcrumbs and applies saved profiles immediately on startup (without
-///    overriding autonomous driver HBM backoff).
-/// 3. Periodically checks for newly discovered or previously-busy unprofiled GPUs and calibrates
-///    them only when idle, honoring an optional `--gpu` filter.
-/// 4. Continuously drains `/dev/kmsg` fault events (including events buffered during probes),
-///    persists demotions before updating sysfs, and retries pending sysfs synchronization
-///    without replaying already-committed fault events.
+/// Queued fault bound to the hardware identity originally observed when it was first seen, so a
+/// deferred retry after a transient pre-save error can never demote a replacement GPU in that slot.
+struct BoundFaultEvent {
+    expected_gpu_id: Option<String>,
+    event: FaultEvent,
+}
+
 fn process_retry_events<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
     persist_path: Option<&Path>,
-    retry_events: &mut VecDeque<FaultEvent>,
+    retry_events: &mut VecDeque<BoundFaultEvent>,
     needs_sysfs_resync: &mut bool,
     filter_gpu: Option<&str>,
 ) {
     if *needs_sysfs_resync {
-        match reconcile_and_apply(backend, store, persist_path) {
+        match reconcile_and_apply_filtered(backend, store, persist_path, filter_gpu) {
             Ok(_) => *needs_sysfs_resync = false,
             Err(e) => {
                 eprintln!("nvdriver-tune: pending sysfs synchronization failed (retrying): {e}");
@@ -1593,12 +1851,23 @@ fn process_retry_events<B: TuneBackend>(
             }
         }
     }
-    while let Some(ev) = retry_events.pop_front() {
-        match handle_fault_event_detailed(backend, store, persist_path, &ev, filter_gpu) {
+    while let Some(item) = retry_events.pop_front() {
+        // Revalidate that the slot still holds the original physical GPU before applying a
+        // deferred fault decision.
+        if let Some(ref expected_id) = item.expected_gpu_id {
+            let gpus = backend.discover_gpus();
+            if resolve_fault_gpu(&gpus, &item.event).is_none_or(|g| &g.id != expected_id) {
+                eprintln!(
+                    "nvdriver-tune: dropping deferred fault retry because target slot no longer holds {expected_id}"
+                );
+                continue;
+            }
+        }
+        match handle_fault_event_detailed(backend, store, persist_path, &item.event, filter_gpu) {
             Ok(FaultApplyOutcome::Applied | FaultApplyOutcome::Unchanged) => {}
             Ok(FaultApplyOutcome::DurablePendingSync(e)) => {
                 // Demotion is already durably saved with `pending_sync_* = true`:
-                // do NOT requeue `ev` (which would double-demote), schedule sysfs resync instead!
+                // do NOT requeue `item` (which would double-demote), schedule sysfs resync instead!
                 eprintln!(
                     "nvdriver-tune: demotion persisted; live sysfs write failed (will retry sync): {e}"
                 );
@@ -1607,7 +1876,14 @@ fn process_retry_events<B: TuneBackend>(
             }
             Err(e) => {
                 eprintln!("nvdriver-tune: fault demotion failed before save (retrying): {e}");
-                retry_events.push_front(ev);
+                let bound_id = item.expected_gpu_id.or_else(|| {
+                    let gpus = backend.discover_gpus();
+                    resolve_fault_gpu(&gpus, &item.event).map(|g| g.id.clone())
+                });
+                retry_events.push_front(BoundFaultEvent {
+                    expected_gpu_id: bound_id,
+                    event: item.event,
+                });
                 break;
             }
         }
@@ -1632,7 +1908,7 @@ pub fn run_watch_loop(
 
     let mut last_cal_attempt = Instant::now() - Duration::from_secs(600);
     let cal_interval = Duration::from_secs(30);
-    let mut retry_events: VecDeque<FaultEvent> = VecDeque::new();
+    let mut retry_events: VecDeque<BoundFaultEvent> = VecDeque::new();
     let mut needs_sysfs_resync = false;
 
     loop {
@@ -1654,7 +1930,17 @@ pub fn run_watch_loop(
             last_cal_attempt = Instant::now();
         }
 
-        retry_events.extend(backend.drain_kmsg_events());
+        let drained = backend.drain_kmsg_events();
+        if !drained.is_empty() {
+            let gpus = backend.discover_gpus();
+            for event in drained {
+                let expected_gpu_id = resolve_fault_gpu(&gpus, &event).map(|g| g.id.clone());
+                retry_events.push_back(BoundFaultEvent {
+                    expected_gpu_id,
+                    event,
+                });
+            }
+        }
         if !retry_events.is_empty() || needs_sysfs_resync {
             if let Some(store) = dry_store.as_mut() {
                 process_retry_events(
@@ -1794,6 +2080,10 @@ mod tests {
         }
         fn drain_kmsg_events(&mut self) -> Vec<FaultEvent> {
             std::mem::take(&mut self.kmsg)
+        }
+        fn requeue_kmsg_events(&mut self, mut events: Vec<FaultEvent>) {
+            events.append(&mut self.kmsg);
+            self.kmsg = events;
         }
         fn settle_clock_change(&mut self, _gpu: &DiscoveredGpu, _domain: ClockDomain, _ndiv: u16) {}
         fn probe_hbm(
@@ -2253,10 +2543,13 @@ mod tests {
         calibrate_gpus(&mut backend, &mut store, None, None, false).unwrap();
 
         backend.fail_next_write = Some(("v100_hbm_ndiv_map".into(), true));
-        let mut retry_events = VecDeque::from([FaultEvent {
-            bdf: Some("0000:81:00.0".into()),
-            gpu_id: None,
-            kind: FaultKind::HbmEccXid { xid: 63 },
+        let mut retry_events = VecDeque::from([BoundFaultEvent {
+            expected_gpu_id: Some("dsn:0000000000008899".into()),
+            event: FaultEvent {
+                bdf: Some("0000:81:00.0".into()),
+                gpu_id: None,
+                kind: FaultKind::HbmEccXid { xid: 63 },
+            },
         }]);
         let mut needs_resync = false;
 
@@ -2310,26 +2603,25 @@ mod tests {
         backend.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), true));
         assert!(reconcile_and_apply(&mut backend, &mut store, None).is_err());
 
-        // `pending_retire_bdf` MUST still be retained so the next retry retires the remaining map.
+        // `pending_retire_bdfs` MUST retain all unfinished old slots across repeated moves.
         assert_eq!(
             store
                 .profiles
                 .get("dsn:0000000000009901")
                 .unwrap()
-                .pending_retire_bdf
-                .as_deref(),
-            Some("0000:81:00.0")
+                .pending_retire_bdfs,
+            vec!["0000:81:00.0".to_string()]
         );
 
+        // Move a second time before the first retirement finishes: BOTH old slots must be retained!
+        backend.gpus[0].bdf = "0000:c4:00.0".into();
         reconcile_and_apply(&mut backend, &mut store, None).unwrap();
-        assert_eq!(
-            store
-                .profiles
-                .get("dsn:0000000000009901")
-                .unwrap()
-                .pending_retire_bdf,
-            None
-        );
+        assert!(store
+            .profiles
+            .get("dsn:0000000000009901")
+            .unwrap()
+            .pending_retire_bdfs
+            .is_empty());
         assert_eq!(
             backend
                 .maps
@@ -2342,6 +2634,13 @@ mod tests {
                 .maps
                 .get("v100_p0_gpc_ndiv_map")
                 .and_then(|m| m.effective_value("0000:b3:00.0")),
+            None
+        );
+        assert_eq!(
+            backend
+                .maps
+                .get("v100_p0_gpc_ndiv_map")
+                .and_then(|m| m.effective_value("0000:c4:00.0")),
             Some(190)
         );
     }

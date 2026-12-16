@@ -9,13 +9,41 @@
 //! - Kernel `/dev/kmsg` Xid 13/48/63/64/94/95 or HBM adaptive backoff events.
 //! - Thermal safety guard (`temp >= 80 C` or missing telemetry).
 
+use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CString};
 use std::ptr;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::sys;
+
+static UNCONFIRMED_TEARDOWN_GPUS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+
+fn teardown_set() -> &'static Mutex<BTreeSet<String>> {
+    UNCONFIRMED_TEARDOWN_GPUS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+/// True if a prior probe on `bdf` exited with work in flight and `cuCtxDestroy` has not yet
+/// confirmed clean teardown; callers treat the GPU as ineligible for new probes until cleared.
+pub fn is_gpu_teardown_pending(bdf: &str) -> bool {
+    teardown_set()
+        .lock()
+        .map(|s| s.contains(bdf))
+        .unwrap_or(true)
+}
+
+fn mark_teardown_pending(bdf: &str) {
+    if let Ok(mut s) = teardown_set().lock() {
+        s.insert(bdf.to_string());
+    }
+}
+
+fn clear_teardown_pending(bdf: &str) {
+    if let Ok(mut s) = teardown_set().lock() {
+        s.remove(bdf);
+    }
+}
 
 /// Default SM stress iteration count per slice (~100 ms on GV100).
 pub const SM_PROBE_ITERS: u32 = 4096;
@@ -126,8 +154,9 @@ DONE:
 /// Embedded PTX 6.0 SM Local Register File (LRF) + FMA stress kernel (`sm_60`+).
 ///
 /// Keeps 16 live `.reg .f32` accumulators active across `iters` tightly unrolled contractive
-/// `fma.rn.f32` rounds (64 FLOPs per iteration per thread) and stores a deterministic finite
-/// checksum per thread so any LRF bit flip or SM ALU corruption is caught immediately.
+/// `fma.rn.f32` rounds (64 FLOPs per iteration per thread), folds intermediate IEEE-754 bits into
+/// an undamped running 32-bit signature every iteration so early transient SM/LRF flips cannot
+/// decay away, and writes `(checksum_bits, running_sig)` (`u64` / 2x `u32`) per thread.
 pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
 .target sm_60
 .address_size 64
@@ -139,7 +168,7 @@ pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
 )
 {
     .reg .pred %p<2>;
-    .reg .b32  %r<6>;
+    .reg .b32  %r<10>;
     .reg .f32  %f<20>;
     .reg .b64  %rd<4>;
 
@@ -175,6 +204,7 @@ pub const PTX_SM_LRF_FMA_STRESS: &str = r#".version 6.0
     add.rn.f32 %f15, %f14, 0f3D000000;
 
     mov.u32 %r2, 0;
+    mov.b32 %r6, 0; // undamped running bit-signature across all iterations
 LOOP:
     setp.ge.u32 %p1, %r2, %r1;
     @%p1 bra STORE;
@@ -215,6 +245,28 @@ LOOP:
     fma.rn.f32 %f14, %f14, %f18, %f15;
     fma.rn.f32 %f15, %f15, %f18, %f0;
 
+    // Fold every accumulator's IEEE-754 bit pattern into the undamped running signature `%r6`
+    // (rotl 1 + xor) so transient errors at any iteration survive until the host verifies.
+    shl.b32 %r7, %r6, 1;
+    shr.b32 %r8, %r6, 31;
+    or.b32  %r6, %r7, %r8;
+    mov.b32 %r9, %f0;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f1;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f2;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f3;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f4;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f5;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f6;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f7;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f8;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f9;  xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f10; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f11; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f12; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f13; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f14; xor.b32 %r6, %r6, %r9;
+    mov.b32 %r9, %f15; xor.b32 %r6, %r6, %r9;
+
     add.u32 %r2, %r2, 1;
     bra LOOP;
 
@@ -235,15 +287,17 @@ STORE:
     add.rn.f32 %f8, %f8, %f12;
     add.rn.f32 %f0, %f0, %f8;
 
-    mul.wide.u32 %rd2, %r5, 4;
+    mul.wide.u32 %rd2, %r5, 8;
     add.u64 %rd3, %rd1, %rd2;
     st.global.f32 [%rd3], %f0;
+    st.global.u32 [%rd3+4], %r6;
     ret;
 }
 "#;
 
 /// Exact IEEE-754 single-rounding FMA reference model for `sm_lrf_fma_stress` lane `tid`.
-pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> f32 {
+/// Returns `(final_checksum, running_bit_signature)`.
+pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> (f32, u32) {
     let f18 = alpha;
     let f17 = 0.25f32;
     let f19 = ((tid + 1) as f32) * (1.0f32 / 256.0f32);
@@ -253,6 +307,7 @@ pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> f32 {
     for i in 1..16 {
         f[i] = f[i - 1] + step;
     }
+    let mut sig: u32 = 0;
     for _ in 0..iters {
         for slot in &mut f {
             *slot = slot.mul_add(f17, f19);
@@ -261,12 +316,16 @@ pub fn sm_lrf_reference_lane(tid: u32, iters: u32, alpha: f32) -> f32 {
             f[i] = f[i].mul_add(f18, f[i + 1]);
         }
         f[15] = f[15].mul_add(f18, f[0]);
+        sig = sig.rotate_left(1);
+        for slot in &f {
+            sig ^= slot.to_bits();
+        }
     }
     let a = (f[0] + f[1]) + (f[2] + f[3]);
     let b = (f[4] + f[5]) + (f[6] + f[7]);
     let c = (f[8] + f[9]) + (f[10] + f[11]);
     let d = (f[12] + f[13]) + (f[14] + f[15]);
-    (a + b) + (c + d)
+    ((a + b) + (c + d), sig)
 }
 
 /// RAII guard for a `dlopen` handle so partial initialization errors always call `dlclose`.
@@ -480,6 +539,7 @@ impl Drop for NvmlApi {
 
 struct TeardownHandles {
     api: Arc<CudaApi>,
+    bdf: String,
     ctx: CuHandle,
     module: CuHandle,
     event: CuHandle,
@@ -491,7 +551,10 @@ struct TeardownHandles {
 unsafe impl Send for TeardownHandles {}
 
 impl TeardownHandles {
-    fn destroy(mut self) {
+    /// Releases all CUDA resources and returns `true` only when `cuCtxDestroy` succeeded (or no
+    /// context was created), confirming the GPU is safe to probe again.
+    fn destroy(mut self) -> bool {
+        let mut ctx_ok = true;
         unsafe {
             if !self.event.is_null() {
                 let _ = (self.api.cu_event_destroy)(self.event);
@@ -503,14 +566,16 @@ impl TeardownHandles {
                 let _ = (self.api.cu_mod_unload)(self.module);
             }
             if !self.ctx.is_null() {
-                let _ = (self.api.cu_ctx_destroy)(self.ctx);
+                ctx_ok = (self.api.cu_ctx_destroy)(self.ctx) == CUDA_SUCCESS;
             }
         }
+        ctx_ok
     }
 }
 
 struct CuContextGuard {
     api: Arc<CudaApi>,
+    bdf: String,
     ctx: CuHandle,
     module: CuHandle,
     event: CuHandle,
@@ -520,18 +585,22 @@ struct CuContextGuard {
     work_in_flight: bool,
     /// Pre-spawned teardown worker acquired BEFORE GPU allocation so bounded teardown can never
     /// fail to spawn or fall back to a blocking CUDA call on the watcher thread.
-    teardown_tx: Option<mpsc::Sender<(TeardownHandles, mpsc::Sender<()>)>>,
+    teardown_tx: Option<mpsc::Sender<(TeardownHandles, mpsc::Sender<bool>)>>,
 }
 
 impl CuContextGuard {
     fn create(api: Arc<CudaApi>, bdf: &str) -> Result<(Self, i32), String> {
-        let (teardown_tx, teardown_rx) = mpsc::channel::<(TeardownHandles, mpsc::Sender<()>)>();
+        let (teardown_tx, teardown_rx) = mpsc::channel::<(TeardownHandles, mpsc::Sender<bool>)>();
         thread::Builder::new()
             .name("nvdriver-tune-cu-teardown".into())
             .spawn(move || {
                 if let Ok((handles, done_tx)) = teardown_rx.recv() {
-                    handles.destroy();
-                    let _ = done_tx.send(());
+                    let bdf_key = handles.bdf.clone();
+                    let ok = handles.destroy();
+                    if ok {
+                        clear_teardown_pending(&bdf_key);
+                    }
+                    let _ = done_tx.send(ok);
                 }
             })
             .map_err(|e| format!("failed to spawn CUDA teardown worker: {e}"))?;
@@ -557,6 +626,7 @@ impl CuContextGuard {
         }
         let mut guard = Self {
             api,
+            bdf: bdf.to_string(),
             ctx,
             module: ptr::null_mut(),
             event: ptr::null_mut(),
@@ -659,27 +729,34 @@ impl CuContextGuard {
 
 impl Drop for CuContextGuard {
     fn drop(&mut self) {
+        let bdf = self.bdf.clone();
         let handles = TeardownHandles {
             api: Arc::clone(&self.api),
+            bdf: bdf.clone(),
             ctx: std::mem::replace(&mut self.ctx, ptr::null_mut()),
             module: std::mem::replace(&mut self.module, ptr::null_mut()),
             event: std::mem::replace(&mut self.event, ptr::null_mut()),
             bufs: std::mem::take(&mut self.bufs),
         };
         if self.work_in_flight {
-            // Hand ownership to the pre-spawned teardown worker so a wedged driver call can never
-            // block the watcher thread or hold `StateLock` indefinitely.
+            // Mark GPU ineligible for new probes until the pre-spawned teardown worker confirms
+            // `cuCtxDestroy == CUDA_SUCCESS`.
+            mark_teardown_pending(&bdf);
             if let Some(tx) = self.teardown_tx.take() {
                 let (done_tx, done_rx) = mpsc::channel();
                 if tx.send((handles, done_tx)).is_ok() {
-                    let _ = done_rx.recv_timeout(TEARDOWN_TIMEOUT);
+                    if let Ok(true) = done_rx.recv_timeout(TEARDOWN_TIMEOUT) {
+                        clear_teardown_pending(&bdf);
+                    }
                 }
             }
             return;
         }
         // Normal synchronous cleanup when all GPU work has cleanly completed (worker exits on tx drop).
         drop(self.teardown_tx.take());
-        handles.destroy();
+        if !handles.destroy() {
+            mark_teardown_pending(&bdf);
+        }
     }
 }
 
@@ -713,6 +790,11 @@ where
     FFault: FnMut() -> Option<String>,
     FClk: FnMut() -> Option<u32>,
 {
+    if is_gpu_teardown_pending(bdf) {
+        return ProbeOutcome::SetupError {
+            reason: format!("prior CUDA context teardown on {bdf} is still unconfirmed"),
+        };
+    }
     let Some(cuda) = CudaApi::open() else {
         return ProbeOutcome::Unavailable;
     };
@@ -867,6 +949,11 @@ where
     FFault: FnMut() -> Option<String>,
     FClk: FnMut() -> Option<u32>,
 {
+    if is_gpu_teardown_pending(bdf) {
+        return ProbeOutcome::SetupError {
+            reason: format!("prior CUDA context teardown on {bdf} is still unconfirmed"),
+        };
+    }
     let Some(cuda) = CudaApi::open() else {
         return ProbeOutcome::Unavailable;
     };
@@ -885,17 +972,21 @@ where
     let blocks = (sm_count as u32).saturating_mul(8).max(64);
     let threads = 256u32;
     let total_threads = (blocks as usize) * (threads as usize);
-    let mut d_out = match guard.alloc(total_threads * 4) {
+    // Each thread writes `[checksum_bits: u32, running_sig: u32]` (8 bytes).
+    let mut d_out = match guard.alloc(total_threads * 8) {
         Ok(p) => p,
         Err(reason) => return ProbeOutcome::SetupError { reason },
     };
-    let mut host_out = vec![0.0f32; total_threads];
-    let mut baseline: Option<Vec<u32>> = None;
+    let mut host_out = vec![[0u32; 2]; total_threads];
+    let mut baseline: Option<Vec<[u32; 2]>> = None;
 
     let mut iters: u32 = SM_PROBE_ITERS;
     let mut alpha: f32 = SM_PROBE_ALPHA;
-    let ref_bits: Vec<u32> = (0..threads)
-        .map(|lane| sm_lrf_reference_lane(lane, iters, alpha).to_bits())
+    let ref_pairs: Vec<[u32; 2]> = (0..threads)
+        .map(|lane| {
+            let (chk, sig) = sm_lrf_reference_lane(lane, iters, alpha);
+            [chk.to_bits(), sig]
+        })
         .collect();
     let start = Instant::now();
     // Wait past one 1 Hz hwmon refresh window before accepting `gpc_clock_mhz` samples so a
@@ -950,7 +1041,7 @@ where
             return outcome;
         }
         let st = unsafe {
-            (cuda.cu_memcpy_dtoh)(host_out.as_mut_ptr().cast(), d_out, total_threads * 4)
+            (cuda.cu_memcpy_dtoh)(host_out.as_mut_ptr().cast(), d_out, total_threads * 8)
         };
         if st != CUDA_SUCCESS {
             return ProbeOutcome::Failed {
@@ -958,27 +1049,26 @@ where
             };
         }
         // Every block executes identical per-lane math (`tid.x`), so all blocks MUST produce
-        // bit-identical finite results matching the CPU reference and repeat across slices.
-        for v in &host_out {
-            if !v.is_finite() {
+        // bit-identical finite checksums AND undamped running bit-signatures matching the CPU
+        // reference and repeating identically across slices.
+        for pair in &host_out {
+            if !f32::from_bits(pair[0]).is_finite() {
                 return ProbeOutcome::Failed {
                     reason: "SM LRF stress produced non-finite output".into(),
                 };
             }
         }
-        let first_block: Vec<u32> = host_out[..threads as usize]
-            .iter()
-            .map(|f| f.to_bits())
-            .collect();
-        if first_block != ref_bits {
+        let first_block: Vec<[u32; 2]> = host_out[..threads as usize].to_vec();
+        if first_block != ref_pairs {
             return ProbeOutcome::Failed {
-                reason: "SM LRF checksum did not match reference recurrence".into(),
+                reason: "SM LRF checksum or running signature did not match reference recurrence"
+                    .into(),
             };
         }
         for blk in 1..blocks as usize {
             let off = blk * (threads as usize);
             for lane in 0..threads as usize {
-                if host_out[off + lane].to_bits() != first_block[lane] {
+                if host_out[off + lane] != first_block[lane] {
                     return ProbeOutcome::Failed {
                         reason: format!("SM LRF checksum mismatch on block {blk} lane {lane}"),
                     };
@@ -1037,15 +1127,24 @@ mod tests {
     fn sm_stress_recurrence_stays_finite_for_all_256_lanes_at_configured_iters() {
         let mut prev = None;
         for lane in 0..256u32 {
-            let val = sm_lrf_reference_lane(lane, SM_PROBE_ITERS, SM_PROBE_ALPHA);
+            let (val, sig) = sm_lrf_reference_lane(lane, SM_PROBE_ITERS, SM_PROBE_ALPHA);
             assert!(
                 val.is_finite() && val.abs() > 1e-6 && val.abs() < 64.0,
                 "lane {lane} produced invalid checksum {val}"
             );
-            if let Some(p) = prev {
-                assert_ne!(val.to_bits(), p, "lane {lane} collapsed to previous lane");
+            assert_ne!(sig, 0, "lane {lane} running bit-signature collapsed to 0");
+            if let Some((p_val, p_sig)) = prev {
+                assert_ne!(
+                    val.to_bits(),
+                    p_val,
+                    "lane {lane} collapsed to previous lane"
+                );
+                assert_ne!(
+                    sig, p_sig,
+                    "lane {lane} signature collapsed to previous lane"
+                );
             }
-            prev = Some(val.to_bits());
+            prev = Some((val.to_bits(), sig));
         }
     }
 

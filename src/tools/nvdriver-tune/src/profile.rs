@@ -72,6 +72,31 @@ impl ClockDomain {
     }
 }
 
+/// Target action for a pending or immediate clock-map restoration, distinguishing removing a
+/// per-BDF entry (`Remove`) from explicitly restoring a numeric value including `0` (`Set(0)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreTarget {
+    Remove,
+    Set(u16),
+}
+
+impl RestoreTarget {
+    pub fn format(self) -> String {
+        match self {
+            Self::Remove => "remove".to_string(),
+            Self::Set(v) => v.to_string(),
+        }
+    }
+}
+
+/// Error returned by [`ProfileStore::save_atomic_classified`] distinguishing failures before the
+/// atomic rename (old file untouched) from post-rename directory-sync errors (new file visible).
+#[derive(Debug)]
+pub struct SaveAtomicError {
+    pub committed_rename: bool,
+    pub io_error: io::Error,
+}
+
 /// Persisted capability record for one physical GPU (keyed by hardware DSN/UUID).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuProfile {
@@ -96,19 +121,17 @@ pub struct GpuProfile {
     /// Crash breadcrumb written before probing a candidate rung; cleared once the rung finishes.
     pub testing_domain: ClockDomain,
     pub testing_ndiv: u16,
-    /// Pending HBM map restoration after an interrupted probe or failed restore write
-    /// (`Some(0)` = remove per-BDF entry, `Some(n)` = write `n`).
-    pub pending_restore_hbm: Option<u16>,
-    /// Pending GPC map restoration after an interrupted probe or failed restore write
-    /// (`Some(0)` = remove per-BDF entry, `Some(n)` = write `n`).
-    pub pending_restore_gpc: Option<u16>,
+    /// Pending HBM map restoration after an interrupted probe or failed restore write.
+    pub pending_restore_hbm: Option<RestoreTarget>,
+    /// Pending GPC map restoration after an interrupted probe or failed restore write.
+    pub pending_restore_gpc: Option<RestoreTarget>,
     /// True when an HBM demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_hbm: bool,
     /// True when a GPC demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_gpc: bool,
-    /// Old PCI BDF whose kernel map entries must be retired after this card moved slots;
-    /// cleared only after both HBM and GPC map retirements succeed.
-    pub pending_retire_bdf: Option<String>,
+    /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
+    /// each entry is retained until both HBM and GPC map retirements succeed.
+    pub pending_retire_bdfs: Vec<String>,
     /// Total runtime demotions (crash breadcrumbs or live Xid/ECC ratchets).
     pub demotions: u32,
     pub updated_epoch: u64,
@@ -135,7 +158,7 @@ impl GpuProfile {
             pending_restore_gpc: None,
             pending_sync_hbm: false,
             pending_sync_gpc: false,
-            pending_retire_bdf: None,
+            pending_retire_bdfs: Vec::new(),
             demotions: 0,
             updated_epoch: now_epoch(),
         }
@@ -208,7 +231,7 @@ impl GpuProfile {
                         }
                         _ => {
                             self.hbm_ndiv = 0;
-                            self.pending_restore_hbm = Some(0);
+                            self.pending_restore_hbm = Some(RestoreTarget::Remove);
                             exhausted = true;
                         }
                     }
@@ -224,7 +247,7 @@ impl GpuProfile {
                         }
                         _ => {
                             self.gpc_ndiv = 0;
-                            self.pending_restore_gpc = Some(0);
+                            self.pending_restore_gpc = Some(RestoreTarget::Remove);
                             exhausted = true;
                         }
                     }
@@ -300,7 +323,7 @@ impl GpuProfile {
                     return None;
                 }
                 self.hbm_ndiv = 0;
-                self.pending_restore_hbm = Some(0);
+                self.pending_restore_hbm = Some(RestoreTarget::Remove);
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -355,7 +378,7 @@ impl GpuProfile {
                     return None;
                 }
                 self.gpc_ndiv = 0;
-                self.pending_restore_gpc = Some(0);
+                self.pending_restore_gpc = Some(RestoreTarget::Remove);
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -379,12 +402,14 @@ fn parse_err(line_no: usize, msg: impl std::fmt::Display) -> io::Error {
     )
 }
 
-fn parse_opt_u16(val: &str, line_no: usize, key: &str) -> io::Result<Option<u16>> {
+fn parse_restore_target(val: &str, line_no: usize, key: &str) -> io::Result<Option<RestoreTarget>> {
     if val.is_empty() || val == "none" {
         Ok(None)
+    } else if val == "remove" {
+        Ok(Some(RestoreTarget::Remove))
     } else {
         val.parse::<u16>()
-            .map(Some)
+            .map(|n| Some(RestoreTarget::Set(n)))
             .map_err(|_| parse_err(line_no, format!("invalid {key}: {val:?}")))
     }
 }
@@ -461,7 +486,7 @@ impl ProfileStore {
                         pending_restore_gpc: None,
                         pending_sync_hbm: false,
                         pending_sync_gpc: false,
-                        pending_retire_bdf: None,
+                        pending_retire_bdfs: Vec::new(),
                         demotions: 0,
                         updated_epoch: 0,
                     });
@@ -576,10 +601,12 @@ impl ProfileStore {
                     })?;
                 }
                 "pending_restore_hbm" => {
-                    prof.pending_restore_hbm = parse_opt_u16(val, line_no, "pending_restore_hbm")?;
+                    prof.pending_restore_hbm =
+                        parse_restore_target(val, line_no, "pending_restore_hbm")?;
                 }
                 "pending_restore_gpc" => {
-                    prof.pending_restore_gpc = parse_opt_u16(val, line_no, "pending_restore_gpc")?;
+                    prof.pending_restore_gpc =
+                        parse_restore_target(val, line_no, "pending_restore_gpc")?;
                 }
                 "pending_sysfs_sync" => {
                     let flag = parse_bool_field(val, line_no, "pending_sysfs_sync")?;
@@ -592,12 +619,16 @@ impl ProfileStore {
                 "pending_sync_gpc" => {
                     prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
                 }
-                "pending_retire_bdf" => {
-                    prof.pending_retire_bdf = if val.is_empty() || val == "none" {
-                        None
-                    } else {
-                        Some(val.to_string())
-                    };
+                "pending_retire_bdf" | "pending_retire_bdfs" => {
+                    for part in val.split(',') {
+                        let b = part.trim();
+                        if !b.is_empty()
+                            && b != "none"
+                            && !prof.pending_retire_bdfs.iter().any(|x| x == b)
+                        {
+                            prof.pending_retire_bdfs.push(b.to_string());
+                        }
+                    }
                 }
                 "demotions" => {
                     prof.demotions = val
@@ -617,8 +648,9 @@ impl ProfileStore {
         if saw_content && !saw_schema {
             return Err(parse_err(1, "missing required schema_version header"));
         }
-        // Cross-field breadcrumb validation: `Probing` must have a complete (domain, ndiv) pair,
-        // and half-populated breadcrumbs are rejected rather than silently ignored.
+        // Cross-field breadcrumb validation: reject half-populated breadcrumbs in all schemas,
+        // and require a complete (domain, ndiv) pair for `status=probing` in schema >= 2 while
+        // still accepting schema-1 files written by earlier versions after clearing breadcrumbs.
         for prof in store.profiles.values() {
             let has_domain = prof.testing_domain != ClockDomain::None;
             let has_ndiv = prof.testing_ndiv != 0;
@@ -633,7 +665,7 @@ impl ProfileStore {
                     ),
                 ));
             }
-            if prof.status == ProfileStatus::Probing && !has_domain {
+            if store.schema_version >= 2 && prof.status == ProfileStatus::Probing && !has_domain {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -669,10 +701,10 @@ impl ProfileStore {
             out.push_str(&format!("testing_domain = {}\n", p.testing_domain.as_str()));
             out.push_str(&format!("testing_ndiv = {}\n", p.testing_ndiv));
             if let Some(v) = p.pending_restore_hbm {
-                out.push_str(&format!("pending_restore_hbm = {v}\n"));
+                out.push_str(&format!("pending_restore_hbm = {}\n", v.format()));
             }
             if let Some(v) = p.pending_restore_gpc {
-                out.push_str(&format!("pending_restore_gpc = {v}\n"));
+                out.push_str(&format!("pending_restore_gpc = {}\n", v.format()));
             }
             if p.pending_sync_hbm {
                 out.push_str("pending_sync_hbm = true\n");
@@ -680,8 +712,11 @@ impl ProfileStore {
             if p.pending_sync_gpc {
                 out.push_str("pending_sync_gpc = true\n");
             }
-            if let Some(ref old_bdf) = p.pending_retire_bdf {
-                out.push_str(&format!("pending_retire_bdf = {old_bdf}\n"));
+            if !p.pending_retire_bdfs.is_empty() {
+                out.push_str(&format!(
+                    "pending_retire_bdfs = {}\n",
+                    p.pending_retire_bdfs.join(",")
+                ));
             }
             out.push_str(&format!("demotions = {}\n", p.demotions));
             out.push_str(&format!("updated_epoch = {}\n", p.updated_epoch));
@@ -689,16 +724,20 @@ impl ProfileStore {
         out
     }
 
-    /// Writes `profiles.conf` durably (`open parent dir` -> `write` -> `sync_all` -> atomic
-    /// `rename` -> parent `dir.sync_all`), removing the temporary file if any step fails.
-    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+    /// Writes `profiles.conf` durably, classifying whether any failure occurred BEFORE or AFTER
+    /// the atomic `rename` so fault-demotion callers never replay an already-committed decision.
+    pub fn save_atomic_classified(&self, path: &Path) -> Result<(), SaveAtomicError> {
+        let pre = |io_error| SaveAtomicError {
+            committed_rename: false,
+            io_error,
+        };
         let parent = match path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(pre)?;
         // Open parent directory BEFORE committing so we never rename without being able to fsync.
-        let dir = File::open(parent)?;
+        let dir = File::open(parent).map_err(pre)?;
         let tmp = tmp_path(path);
         let mut cleanup = TempFileGuard {
             path: tmp.clone(),
@@ -709,14 +748,24 @@ impl ProfileStore {
                 .create(true)
                 .truncate(true)
                 .write(true)
-                .open(&tmp)?;
-            f.write_all(self.serialize().as_bytes())?;
-            f.sync_all()?;
+                .open(&tmp)
+                .map_err(pre)?;
+            f.write_all(self.serialize().as_bytes()).map_err(pre)?;
+            f.sync_all().map_err(pre)?;
         }
-        fs::rename(&tmp, path)?;
+        fs::rename(&tmp, path).map_err(pre)?;
         cleanup.armed = false;
-        dir.sync_all()?;
+        dir.sync_all().map_err(|io_error| SaveAtomicError {
+            committed_rename: true,
+            io_error,
+        })?;
         Ok(())
+    }
+
+    /// Writes `profiles.conf` durably (`open parent dir` -> `write` -> `sync_all` -> atomic
+    /// `rename` -> parent `dir.sync_all`), removing the temporary file if any step fails.
+    pub fn save_atomic(&self, path: &Path) -> io::Result<()> {
+        self.save_atomic_classified(path).map_err(|e| e.io_error)
     }
 
     /// Finds a mutable profile by its current/last PCI BDF.
@@ -814,9 +863,10 @@ mod tests {
         prof.gpc_min_bad_ndiv = 190;
         prof.hbm_bw_gbps = 912.5;
         prof.sm_gflops = 14123.4;
-        prof.pending_restore_hbm = Some(74);
+        prof.pending_restore_hbm = Some(RestoreTarget::Set(74));
+        prof.pending_restore_gpc = Some(RestoreTarget::Set(0));
         prof.pending_sync_hbm = true;
-        prof.pending_retire_bdf = Some("0000:80:00.0".into());
+        prof.pending_retire_bdfs = vec!["0000:80:00.0".into(), "0000:81:00.0".into()];
         prof.demotions = 2;
         store.profiles.insert(prof.id.clone(), prof.clone());
 
@@ -828,10 +878,14 @@ mod tests {
         assert_eq!(p2.hbm_min_bad_ndiv, 82);
         assert_eq!(p2.gpc_ndiv, 184);
         assert_eq!(p2.gpc_min_bad_ndiv, 190);
-        assert_eq!(p2.pending_restore_hbm, Some(74));
+        assert_eq!(p2.pending_restore_hbm, Some(RestoreTarget::Set(74)));
+        assert_eq!(p2.pending_restore_gpc, Some(RestoreTarget::Set(0)));
         assert!(p2.pending_sync_hbm);
         assert!(!p2.pending_sync_gpc);
-        assert_eq!(p2.pending_retire_bdf.as_deref(), Some("0000:80:00.0"));
+        assert_eq!(
+            p2.pending_retire_bdfs,
+            vec!["0000:80:00.0".to_string(), "0000:81:00.0".to_string()]
+        );
         assert_eq!(p2.status, ProfileStatus::Calibrated);
         assert_eq!(p2.demotions, 2);
     }
@@ -899,7 +953,7 @@ mod tests {
         assert!(prof.reconcile_crash_breadcrumb(true));
         assert_eq!(prof.gpc_min_bad_ndiv, 172);
         assert_eq!(prof.gpc_ndiv, 0);
-        assert_eq!(prof.pending_restore_gpc, Some(0));
+        assert_eq!(prof.pending_restore_gpc, Some(RestoreTarget::Remove));
         assert_eq!(prof.status, ProfileStatus::Failed);
         assert!(!prof.is_gpc_allowed(172));
 
@@ -909,7 +963,7 @@ mod tests {
         assert!(prof_hbm.reconcile_crash_breadcrumb(true));
         assert_eq!(prof_hbm.hbm_min_bad_ndiv, 65);
         assert_eq!(prof_hbm.hbm_ndiv, 0);
-        assert_eq!(prof_hbm.pending_restore_hbm, Some(0));
+        assert_eq!(prof_hbm.pending_restore_hbm, Some(RestoreTarget::Remove));
         assert_eq!(prof_hbm.status, ProfileStatus::Failed);
         assert!(!prof_hbm.is_hbm_allowed(65));
     }

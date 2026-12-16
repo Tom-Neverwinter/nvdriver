@@ -639,6 +639,15 @@ EOF
   sudo systemctl daemon-reload 2>/dev/null || true
 fi
 if command -v systemctl >/dev/null 2>&1 && { [ -e /etc/systemd/system/nvdriver-tune.service ] || [ -e /etc/default/nvdriver-tune ]; }; then
+  # Under the policy lock, refresh inherited AUTO_TUNE from the saved policy when neither
+  # AUTO_TUNE nor NVDRIVER_AUTO_TUNE was explicitly supplied, so a concurrent run's decision wins.
+  if [ "$AUTO_TUNE_EXPLICIT" = "0" ] && [ -f /etc/default/nvdriver-tune ]; then
+    if grep -Eq '^[[:space:]]*NVDRIVER_AUTO_TUNE=(0|false|FALSE|no|NO)[[:space:]]*$' /etc/default/nvdriver-tune; then
+      AUTO_TUNE=0
+    else
+      AUTO_TUNE=1
+    fi
+  fi
   if [ "$AUTO_TUNE_EXPLICIT" = "1" ] || [ ! -f /etc/default/nvdriver-tune ]; then
     sudo mkdir -p /etc/default
     if [ "$AUTO_TUNE" = "1" ]; then

@@ -50,9 +50,14 @@ fn auto_tune_disabled() -> bool {
         return is_disabled_value(&val);
     }
     if let Ok(text) = fs::read_to_string(DEFAULT_POLICY_PATH) {
+        // Match systemd `EnvironmentFile` grammar: whole-line `#`/`;` comments only (no inline
+        // comment stripping) so installer, systemd service, and direct CLI agree identically.
         let mut disabled = false;
         for raw in text.lines() {
-            let line = raw.split('#').next().unwrap_or("").trim();
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "NVDRIVER_AUTO_TUNE" {
                     disabled = is_disabled_value(v);
@@ -142,9 +147,8 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
             if matches {
                 // Only retire a historical BDF if no OTHER discovered GPU currently occupies it
                 // so resetting a removed/moved card by hardware ID never clears a successor's override.
-                for bdf in [p.last_bdf.as_str()]
-                    .into_iter()
-                    .chain(p.pending_retire_bdf.as_deref())
+                for bdf in std::iter::once(p.last_bdf.as_str())
+                    .chain(p.pending_retire_bdfs.iter().map(String::as_str))
                 {
                     let occupied_by_other = discovered.iter().any(|g| g.bdf == bdf && g.id != *id);
                     if !bdf.is_empty() && !occupied_by_other {
@@ -163,7 +167,7 @@ fn cmd_reset(state_path: &Path, filter: Option<&str>, dry_run: bool) -> ExitCode
     } else {
         for p in store.profiles.values() {
             removed_bdfs.push((p.family, p.last_bdf.clone()));
-            if let Some(ref old_bdf) = p.pending_retire_bdf {
+            for old_bdf in &p.pending_retire_bdfs {
                 removed_bdfs.push((p.family, old_bdf.clone()));
             }
         }
