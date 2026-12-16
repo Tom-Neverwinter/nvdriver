@@ -1038,6 +1038,66 @@ pub fn parse_inforom_rrl(raw: &[u8]) -> Result<InfoRomRrl, NvStatus> {
     })
 }
 
+/// Maximum number of retired pages in an InfoROM `PBL` v2.00 / v3.00 object (`_nv037253rm`).
+pub const INFOROM_PBL_MAX_ENTRIES: usize = 64;
+
+/// Decodes all retired-page entries from a raw InfoROM `PBL` object using the exact
+/// stock 580.178.04 `_nv037253rm` / `_nv057676rm` packed layout:
+/// - v2.00 (`"3s2bwb3b128q5b"`, 1040 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
+/// - v2.01 (`"3s2bwb3b40q5b"`, 336 B): 20 × `u64` ECC-on at `+11`, 20 × `u64` ECC-off at `+171`
+/// - v3.00 (`"3s2bwb3b128q64d1b"`, 1292 B): 64 × `u64` ECC-on at `+11`, 64 × `u64` ECC-off at `+523`
+///
+/// Each output entry in `out_ecc_on` / `out_ecc_off` is the 28-bit 4 KiB page frame number
+/// (`low32 & 0x0fff_ffff`; physical VRAM byte address = `pfn << 12`), and `out_sources[i]`
+/// holds bits `[31:29]` of the ECC-off low word (retirement cause: SBE/DBE).
+pub fn parse_inforom_pbl_entries(
+    raw: &[u8],
+    out_ecc_on: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_ecc_off: &mut [u32; INFOROM_PBL_MAX_ENTRIES],
+    out_sources: &mut [u8; INFOROM_PBL_MAX_ENTRIES],
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    let header = parse_inforom_header(raw)?;
+    if !crate::le::idx::eq(&header.object_type, b"PBL") || header.size < 16 {
+        return Err(NvStatus(0x25));
+    }
+    let (array_slots, max_valid) = match (header.version, header.subversion) {
+        (2, 0) => (64usize, 64usize),
+        (2, 1) => (20usize, 20usize),
+        (3, 0) => {
+            let v3_cap = usize::from(raw[10]);
+            let eff_cap = if v3_cap == 0 || v3_cap > 64 {
+                64
+            } else {
+                v3_cap
+            };
+            (64usize, eff_cap)
+        }
+        _ => return Err(NvStatus(0x56)),
+    };
+    let ecc_on_base = 11usize;
+    let ecc_off_base = ecc_on_base + array_slots * 8;
+    let count = usize::from(raw[9])
+        .min(max_valid)
+        .min(INFOROM_PBL_MAX_ENTRIES);
+    let mut valid = 0usize;
+    let mut i = 0usize;
+    while i < count {
+        let on_off = ecc_on_base + i * 8;
+        let off_off = ecc_off_base + i * 8;
+        if off_off + 8 > raw.len() {
+            break;
+        }
+        let on_lo = crate::le::idx::u32(raw, on_off);
+        let off_lo = crate::le::idx::u32(raw, off_off);
+        out_ecc_on[valid] = on_lo & 0x0fff_ffff;
+        out_ecc_off[valid] = off_lo & 0x0fff_ffff;
+        out_sources[valid] = (off_lo >> 29) as u8;
+        valid += 1;
+        i += 1;
+    }
+    Ok((header, valid))
+}
+
 /// Parses an InfoROM `PBL` page-blacklist object (v2.00 `"3s2bwb3b128q5b"`,
 /// v2.01 `"3s2bwb3b40q5b"`, v3.00 `"3s2bwb3b128q64d1b"`).
 pub fn parse_inforom_pbl(raw: &[u8]) -> Result<InfoRomPbl, NvStatus> {

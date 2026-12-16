@@ -2994,6 +2994,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
+    /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
+    retired_pages: DynVec<(u32, u64), A>,
     /// Cached sorted, disjoint, maximally-merged occupied video extents for `video_cache_gpu`.
     /// When `video_cache_valid` is true, `video_cache[..video_cache_len]` matches the exact
     /// output of `collect_video_extents + sort_extents_by_base + merge_sorted_extents`.
@@ -3135,6 +3137,7 @@ impl<A: RmAlloc> Table<A> {
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
+            retired_pages: DynVec::new(),
             video_cache_gpu: 0,
             video_cache_valid: false,
             video_cache_len: 0,
@@ -3590,12 +3593,62 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
+    /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
+    /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        let mut write = 0usize;
+        let len = self.retired_pages.len();
+        for read in 0..len {
+            let entry = self.retired_pages.as_slice()[read];
+            if entry.0 != gpu {
+                self.retired_pages.as_mut_slice()[write] = entry;
+                write += 1;
+            }
+        }
+        while self.retired_pages.len() > write {
+            let _ = self.retired_pages.pop();
+        }
+        for &raw_pfn in pfns {
+            let pfn = raw_pfn & 0x0fff_ffff;
+            if pfn == 0 {
+                continue;
+            }
+            let base = u64::from(pfn) << 12;
+            let mut dup = false;
+            for &(rgpu, rbase) in self.retired_pages.as_slice() {
+                if rgpu == gpu && rbase == base {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup && !self.retired_pages.try_push((gpu, base)) {
+                return Err(status::NO_MEMORY);
+            }
+        }
+        if self.video_cache_gpu == gpu {
+            self.video_cache_valid = false;
+        }
+        Ok(())
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
     fn collect_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         self.scratch.clear();
         self.scatter_id_scratch.clear();
+        for &(rgpu, base) in self.retired_pages.as_slice() {
+            if rgpu == gpu {
+                let ext = Extent {
+                    base,
+                    last: base.saturating_add(0xfff),
+                };
+                if !self.scratch.try_push(ext) {
+                    return Err(status::NO_MEMORY);
+                }
+            }
+        }
         for object in self.objects.iter().flatten() {
             if object.gpu == gpu {
                 collect_backing_extent_or_scatter(
@@ -9759,5 +9812,25 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn retired_pfns_are_excluded_from_video_extents() {
+        let mut table: Table = Table::new();
+        // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
+        table.set_retired_pfns(7, &[0x100, 0x100, 0]).unwrap();
+        table.ensure_video_cache(7).unwrap();
+        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        assert_eq!(cached.len(), 1);
+        assert_eq!(
+            cached[0],
+            Extent {
+                base: 0x0010_0000,
+                last: 0x0010_0fff,
+            }
+        );
+        // Unrelated GPU 8 sees no retired pages from GPU 7.
+        table.ensure_video_cache(8).unwrap();
+        assert_eq!(table.video_cache_len, 0);
     }
 }
