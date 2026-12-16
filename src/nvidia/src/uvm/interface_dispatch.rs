@@ -5152,6 +5152,34 @@ mod tests {
     }
 
     #[test]
+    fn address_space_create_uses_legacy_timer_offsets_and_subctx_for_pascal_maxwell() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let bar0 = 0x1000_0000usize;
+        for (idx, (fam, arch, imp)) in [
+            (ArchFamily::Maxwell1, 0x110u32, 0x7u32),
+            (ArchFamily::Maxwell2, 0x120, 0x4),
+            (ArchFamily::Pascal, 0x130, 0x4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let uuid = [0x40 + idx as u8; 16];
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.family = fam;
+            desc.gpu_arch = arch;
+            desc.gpu_implementation = imp;
+            desc.bar0_vaddr = bar0;
+            reg.add_probed_gpu(desc).unwrap();
+            let (sess, _) = reg.session_create().unwrap();
+            let dev = reg.device_create(sess, &uuid).unwrap();
+            let (_va, info) = reg.address_space_create(dev, 0, 1u64 << 40, false).unwrap();
+            assert_eq!(info.time0_offset as usize, bar0 + 0x9400);
+            assert_eq!(info.time1_offset as usize, bar0 + 0x9410);
+            assert_eq!(info.max_subctx_count, 1);
+        }
+    }
+
+    #[test]
     fn get_gpu_info_uses_per_chip_uvm_classes_for_ampere_and_pascal() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
 

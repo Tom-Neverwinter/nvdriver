@@ -873,6 +873,51 @@ mod test_locks {
     extern "C" fn nv_rs_rm_api_unlock() {}
 }
 
+/// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.
+/// When `legacy_arch` is `Some((family, gpu_arch, gpu_implementation, ecc_enabled))`, overrides
+/// the descriptor's Volta defaults so Maxwell/Pascal GPUs use legacy BAR0 timer offsets
+/// (`0x9400`/`0x9410`), `max_subctx_count = 1`, and per-chip UVM classes.
+///
+/// # Safety
+/// Must be called while `nv_rs_rm_api_lock` is already held.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn register_live_gpu_inner(
+    gpu_id: u32,
+    uuid: [u8; 16],
+    pci_device_id: u32,
+    fb_size_bytes: u64,
+    legacy_arch: Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32, u32, bool)>,
+    pci_dev_cookie: usize,
+    bar0_vaddr: usize,
+    fault_ring_cpu: usize,
+    fault_ring_size: u32,
+    pma_window: (u64, u64),
+) {
+    unsafe {
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
+        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled)) = legacy_arch {
+            desc.family = family;
+            desc.gpu_arch = gpu_arch;
+            desc.gpu_implementation = gpu_implementation;
+            desc.ecc_enabled = ecc_enabled;
+        }
+        desc.gpu_id = gpu_id;
+        desc.pci_dev_cookie = pci_dev_cookie;
+        desc.bar0_vaddr = bar0_vaddr;
+        desc.fault_ring_cpu = fault_ring_cpu;
+        desc.fault_ring_size = fault_ring_size;
+        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
+            desc.dma_addressable_limit = limit;
+        }
+        let iface = iface_mut();
+        let _ = iface.add_probed_gpu(desc);
+        // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
+        // and below the internal VRAM pool.
+        iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
+    }
+}
+
 /// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// The platform info's `dma_addressable_limit` follows the GPU's recorded DMA width
@@ -896,20 +941,56 @@ pub(crate) unsafe fn register_live_gv100(
     pma_window: (u64, u64),
 ) {
     unsafe {
-        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        desc.gpu_id = gpu_id;
-        desc.pci_dev_cookie = pci_dev_cookie;
-        desc.bar0_vaddr = bar0_vaddr;
-        desc.fault_ring_cpu = fault_ring_cpu;
-        desc.fault_ring_size = fault_ring_size;
-        if let Some(limit) = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id)) {
-            desc.dma_addressable_limit = limit;
-        }
-        let iface = iface_mut();
-        let _ = iface.add_probed_gpu(desc);
-        // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
-        // and below the internal VRAM pool.
-        iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
+        register_live_gpu_inner(
+            gpu_id,
+            uuid,
+            pci_device_id,
+            fb_size_bytes,
+            None,
+            pci_dev_cookie,
+            bar0_vaddr,
+            fault_ring_cpu,
+            fault_ring_size,
+            pma_window,
+        );
+    }
+}
+
+/// Registers a live legacy pre-Volta GPU (Maxwell or Pascal) in the RM↔UVM interface table
+/// with its actual [`nv_rs_core::gpu::chip_arch::ArchFamily`], architecture, implementation,
+/// and ECC state so UVM selects legacy BAR0 timer offsets (`0x9400`/`0x9410`),
+/// `max_subctx_count = 1`, and per-chip UVM classes rather than Volta defaults.
+///
+/// # Safety
+/// Must be called while `nv_rs_rm_api_lock` is already held.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn register_live_legacy_gpu(
+    gpu_id: u32,
+    uuid: [u8; 16],
+    pci_device_id: u32,
+    fb_size_bytes: u64,
+    family: nv_rs_core::gpu::chip_arch::ArchFamily,
+    gpu_arch: u32,
+    gpu_implementation: u32,
+    ecc_enabled: bool,
+    pci_dev_cookie: usize,
+    bar0_vaddr: usize,
+    pma_window: (u64, u64),
+) {
+    unsafe {
+        register_live_gpu_inner(
+            gpu_id,
+            uuid,
+            pci_device_id,
+            fb_size_bytes,
+            Some((family, gpu_arch, gpu_implementation, ecc_enabled)),
+            pci_dev_cookie,
+            bar0_vaddr,
+            0,
+            0,
+            pma_window,
+        );
     }
 }
 
