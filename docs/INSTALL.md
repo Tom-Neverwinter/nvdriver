@@ -402,6 +402,8 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
 
 1. **Pull the new source:**
    ```sh
+   # If you previously checked out a release tag (detached HEAD), return to master first:
+   git checkout master
    git pull --ff-only
    # Or check out a specific release tag, e.g. git checkout v0.3.2
    ```
@@ -418,8 +420,8 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
    # Or, if you use boot-time autoloading:
    # AUTOLOAD=1 ./install.sh
    ```
-   Then restart your display manager or GPU services (`sudo systemctl start gdm` / `sddm` / `lightdm`).
-4. **If you upgraded the Linux kernel at the same time** (or cannot stop the active desktop session): boot into the target kernel first (since `./install.sh` requires `KREL` to match `uname -r`), or stage modules for another kernel with `make modules_install KERNEL_UNAME=<target-krel>`. When `AUTOLOAD=1` is enabled and your initramfs embeds GPU modules, rebuild the initramfs after installing (see Step 5 above).
+   Then restart your display manager or GPU services (`sudo systemctl start gdm` / `sddm` / `lightdm`). If you use `AUTOLOAD=1` and your initramfs embeds GPU modules, rebuild the initramfs before you reboot (see Step 5 above) so the next boot does not load the older module from the initramfs.
+4. **If you upgraded the Linux kernel at the same time** (or cannot stop the active desktop session): boot into the target kernel first (since `./install.sh` requires `KREL` to match `uname -r`), or stage modules for another kernel into a staging directory with `make modules_install KERNEL_UNAME=<target-krel> INSTALL_MOD_PATH=<staging-dir>`. When `AUTOLOAD=1` is enabled and your initramfs embeds GPU modules, rebuild the initramfs after installing (see Step 5 above).
 
 ---
 
