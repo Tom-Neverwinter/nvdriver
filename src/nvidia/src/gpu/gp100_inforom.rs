@@ -298,6 +298,18 @@ fn pick_chunks<F: FnMut(u64) -> u32>(
     tag: &[u8; 3],
     out: &mut [Option<Chunk>; MAX_CHUNKS],
 ) -> Option<()> {
+    pick_chunks_in_range(prom, base, size, tag, 0, u16::MAX, out)
+}
+
+fn pick_chunks_in_range<F: FnMut(u64) -> u32>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    tag: &[u8; 3],
+    min_offset: u16,
+    max_offset: u16,
+    out: &mut [Option<Chunk>; MAX_CHUNKS],
+) -> Option<()> {
     let mut block = base + BLOCK;
     while block < base + size {
         let h = prom.header(block)?;
@@ -305,6 +317,8 @@ fn pick_chunks<F: FnMut(u64) -> u32>(
             && h.tag[0] == tag[0]
             && h.tag[1] == tag[1]
             && h.tag[2] == tag[2]
+            && h.offset >= min_offset
+            && h.offset < max_offset
             && u32::from(h.len) <= BLOCK - BLOCK_HEADER
         {
             let chunk = Chunk {
@@ -416,6 +430,74 @@ fn collect_versions<F: FnMut(u64) -> u32>(
         block += BLOCK;
     }
     Some(())
+}
+
+/// Reads the GP100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B). Returns
+/// `Some(obj_size)` when a complete, checksum-valid `PBL` object was reassembled (#1683).
+#[inline(never)]
+pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
+    const SPLIT: u16 = 896; // 8 * 112B max per pass so each [Option<Chunk>; 8] stays <= 96B
+    let mut prom = Prom { rd32 };
+    let (base, size) = prom.find_area()?;
+    let mut lo = [None; MAX_CHUNKS];
+    let mut hi = [None; MAX_CHUNKS];
+    pick_chunks_in_range(&mut prom, base, size, b"PBL", 0, SPLIT, &mut lo)?;
+    pick_chunks_in_range(
+        &mut prom,
+        base,
+        size,
+        b"PBL",
+        SPLIT,
+        buf.len() as u16,
+        &mut hi,
+    )?;
+    for chunk in lo.iter().chain(hi.iter()).flatten() {
+        let start = usize::from(chunk.offset);
+        let len = usize::from(chunk.len);
+        if start.saturating_add(len) > buf.len() {
+            return None;
+        }
+        let mut i = 0u32;
+        while (i as usize) < len {
+            let at = start + i as usize;
+            buf[at] = prom.byte(chunk.block + BLOCK_HEADER + i)?;
+            i += 1;
+        }
+    }
+    let has_byte = |pos: usize| -> bool {
+        for chunk in lo.iter().chain(hi.iter()).flatten() {
+            let s = usize::from(chunk.offset);
+            if pos >= s && pos < s.saturating_add(usize::from(chunk.len)) {
+                return true;
+            }
+        }
+        false
+    };
+    let mut at = 0usize;
+    while at < 8 {
+        if !has_byte(at) {
+            return None;
+        }
+        at += 1;
+    }
+    if buf[0] != b'P' || buf[1] != b'B' || buf[2] != b'L' {
+        return None;
+    }
+    let obj_len = usize::from(crate::le::idx::u16(buf, 5));
+    if obj_len < 16 || obj_len > buf.len() {
+        return None;
+    }
+    while at < obj_len {
+        if !has_byte(at) {
+            return None;
+        }
+        at += 1;
+    }
+    if !crate::gpu::vbios_devinit::inforom_verify_checksum(&buf[..obj_len]) {
+        return None;
+    }
+    Some(obj_len)
 }
 
 /// Reads the GP100 InfoROM through the PROM window into `out` (cleared first).

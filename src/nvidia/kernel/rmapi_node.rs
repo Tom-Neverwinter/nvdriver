@@ -2632,23 +2632,54 @@ unsafe fn populate_live_inforom(
 }
 
 /// Applies any InfoROM `PBL` retired physical VRAM pages captured by the most recent
-/// `populate_live_inforom` scan to `node.classes.memory` for `gpu_id` (#1683).
+/// `populate_live_inforom` scan (or GP100 block-FS fallback when `rd` is supplied) to
+/// `node.classes.memory` for `gpu_id` (#1683). Returns `-ENOMEM` (`-12`) if the
+/// retired-page ledger cannot be updated so activation fails closed rather than
+/// admitting allocations over known-bad VRAM pages.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-unsafe fn apply_live_inforom_retired_pages(node: &mut Node, gpu_id: u32, ecc_enabled: bool) {
-    let scratch = unsafe { &*ptr::addr_of!(INFOROM_SCAN_SCRATCH) };
+unsafe fn apply_live_inforom_retired_pages(
+    node: &mut Node,
+    gpu_id: u32,
+    ecc_enabled: bool,
+    pci: *mut core::ffi::c_void,
+    try_gp100_block_fs: bool,
+) -> Result<(), i32> {
+    let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    if scratch.pbl_entry_count == 0 && try_gp100_block_fs {
+        let mut regs = PciPromRegs { pci };
+        let rd32 = |addr: u64| {
+            use nv_rs_core::gpu::registers::RegisterIo;
+            regs.read32(addr as u32).unwrap_or(u32::MAX)
+        };
+        if let Some(len) =
+            nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
+        {
+            if let Ok((_, n)) = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries(
+                &scratch.obj_buf[..len],
+                &mut scratch.pbl_ecc_on_pages,
+                &mut scratch.pbl_ecc_off_pages,
+                &mut scratch.pbl_sources,
+            ) {
+                scratch.pbl_entry_count = n;
+            }
+        }
+    }
     let count = scratch
         .pbl_entry_count
         .min(nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES);
     if count == 0 {
-        return;
+        return Ok(());
     }
     let pfns = if ecc_enabled {
         &scratch.pbl_ecc_on_pages[..count]
     } else {
         &scratch.pbl_ecc_off_pages[..count]
     };
-    let _ = node.classes.memory.set_retired_pfns(gpu_id, pfns);
+    node.classes
+        .memory
+        .set_retired_pfns(gpu_id, pfns)
+        .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2824,6 +2855,7 @@ pub(crate) unsafe fn activate_runtime(
             // the engine is active again; a failed read keeps it `Invalidated` (#500).
             refresh_invalidated_ce_states(node);
         }
+        let mut gv100_reg: Option<([u8; 16], u32, bool)> = None;
         if let Some(f) = node.gpus.facts_mut(gpu_id) {
             f.gv100_gr_static_info_loaded =
                 (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some();
@@ -2851,6 +2883,10 @@ pub(crate) unsafe fn activate_runtime(
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            gv100_reg = Some((uuid, f.pci_device_id, f.ecc_enabled));
+        }
+        if let Some((uuid, pci_device_id, gv100_ecc_enabled)) = gv100_reg {
+            apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled, pci, false)?;
             unsafe extern "C" {
                 fn nv_rs_pci_pdev(pci: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
                 fn nv_rs_pci_bar0_info(
@@ -2872,7 +2908,7 @@ pub(crate) unsafe fn activate_runtime(
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
-                f.pci_device_id,
+                pci_device_id,
                 clamped_vram,
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
@@ -2882,11 +2918,6 @@ pub(crate) unsafe fn activate_runtime(
             );
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
-        let gv100_ecc_enabled = node
-            .gpus
-            .facts(gpu_id)
-            .is_some_and(|f| f.ecc_enabled);
-        apply_live_inforom_retired_pages(node, gpu_id, gv100_ecc_enabled);
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }
@@ -3384,11 +3415,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }
-        let legacy_ecc_enabled = node
+        let (legacy_ecc_enabled, is_gp100) = node
             .gpus
             .facts(gpu_id)
-            .is_some_and(|f| f.ecc_enabled);
-        apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled);
+            .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
+        apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100)?;
         if let Some(instance) = node.gpus.instance_of(gpu_id) {
             node.cache.flush(instance as u8);
         }

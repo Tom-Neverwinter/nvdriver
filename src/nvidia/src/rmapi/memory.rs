@@ -3596,7 +3596,42 @@ impl<A: RmAlloc> Table<A> {
     /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
     /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
     /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    ///
+    /// Reserves storage before mutating the ledger so an OOM error leaves both the
+    /// existing retired-page list and `video_cache` coherent.
     pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        let mut kept = 0usize;
+        for &(rgpu, _) in self.retired_pages.as_slice() {
+            if rgpu != gpu {
+                kept += 1;
+            }
+        }
+        let mut add_count = 0usize;
+        for (idx, &raw_pfn) in pfns.iter().enumerate() {
+            let pfn = raw_pfn & 0x0fff_ffff;
+            if pfn == 0 {
+                continue;
+            }
+            let mut dup = false;
+            for &prev in &pfns[..idx] {
+                if (prev & 0x0fff_ffff) == pfn {
+                    dup = true;
+                    break;
+                }
+            }
+            if !dup {
+                add_count += 1;
+            }
+        }
+        if !self
+            .retired_pages
+            .reserve_total(kept.saturating_add(add_count))
+        {
+            return Err(status::NO_MEMORY);
+        }
+        if self.video_cache_gpu == gpu {
+            self.video_cache_valid = false;
+        }
         let mut write = 0usize;
         let len = self.retired_pages.len();
         for read in 0..len {
@@ -3609,25 +3644,22 @@ impl<A: RmAlloc> Table<A> {
         while self.retired_pages.len() > write {
             let _ = self.retired_pages.pop();
         }
-        for &raw_pfn in pfns {
+        for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
             if pfn == 0 {
                 continue;
             }
-            let base = u64::from(pfn) << 12;
             let mut dup = false;
-            for &(rgpu, rbase) in self.retired_pages.as_slice() {
-                if rgpu == gpu && rbase == base {
+            for &prev in &pfns[..idx] {
+                if (prev & 0x0fff_ffff) == pfn {
                     dup = true;
                     break;
                 }
             }
-            if !dup && !self.retired_pages.try_push((gpu, base)) {
-                return Err(status::NO_MEMORY);
+            if !dup {
+                let base = u64::from(pfn) << 12;
+                let _ = self.retired_pages.try_push((gpu, base));
             }
-        }
-        if self.video_cache_gpu == gpu {
-            self.video_cache_valid = false;
         }
         Ok(())
     }
